@@ -87,12 +87,13 @@ A connection goes through the tunnel when all of these hold:
 3. Its destination is inside the peer's `AllowedIPs`.
 4. Its destination isn't on the bypass IP list.
 
-Bypass always wins. If the tunnel has no IPv6 address, tunneled apps' IPv6 traffic is refused rather than leaked, so they fall back to IPv4.
+Bypass always wins. Bypassed destinations are left out of the adapter's routes, so Windows sends them out your normal connection and the engine never touches them. If the tunnel has no IPv6 address, tunneled apps' IPv6 traffic is refused rather than leaked, so they fall back to IPv4.
 
 ## Good to know
 
 - **DNS is all-or-nothing.** Windows resolves names for every app in one system service, so lookups can't be split per app. Each tunnel either uses your normal DNS or sends every lookup through the tunnel.
 - **Local network traffic stays local.** Addresses on your own subnet don't go through the tunnel.
+- **Peer-to-peer apps may need a direct destination.** Windows can't route by app, so direct traffic from other apps, including Always direct apps, still passes through Splitwire's adapter. Most apps can't tell. Apps that connect peer to peer, like RustDesk, can: they see the adapter's address as their own and fail to connect. Add their server under Direct destinations, which skips the adapter entirely.
 - **Other VPN clients.** Keep other VPNs disconnected while Splitwire is connected. Having them installed is fine.
 - **The tray icon matters.** Quitting Splitwire disconnects the tunnel, so nothing keeps routing your traffic without you seeing it.
 - **The kill switch blocks everything for a moment.** While the engine itself restarts (a second or two), it blocks all traffic, not only the tunnel's apps. Disconnecting always stops it blocking.
