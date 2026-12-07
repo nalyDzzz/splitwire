@@ -125,7 +125,7 @@ export function RoutingEditor({ tunnel }: { tunnel: Tunnel }) {
       <Section
         tone="track"
         title="Direct destinations"
-        description="Traffic to these addresses never uses the tunnel, whichever app sends it. Your local network already stays direct."
+        description="Traffic to these addresses goes straight out your normal connection, whichever app sends it. Add servers here for apps that only work with a fully direct connection, like remote desktop tools. Your local network already stays direct."
       >
         <CidrInput
           values={routing.bypassIps}

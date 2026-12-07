@@ -95,29 +95,40 @@ pub fn build_config(tunnel: &Tunnel, opts: &EngineOptions) -> Result<Value, Stri
     // Where in-scope traffic goes.
     let to_tunnel = if blocked { json!({ "action": "reject" }) } else { json!({ "outbound": TUNNEL_TAG }) };
 
+    let mut tun = json!({
+        "type": "tun",
+        "tag": "tun-in",
+        "interface_name": opts.interface_name,
+        // Always both families: with strict_route, a TUN without IPv6
+        // makes sing-box block all IPv6, including ::1 loopback (which
+        // breaks local dev servers). IPv-6-less hosts are handled by the
+        // route rules and DNS strategy instead.
+        "address": [TUN_ADDRESS_V4, TUN_ADDRESS_V6],
+        "mtu": 9000,
+        "auto_route": true,
+        "strict_route": true,
+        // The default "mixed" stack hands TCP to Windows through a local
+        // listener, which only works if a firewall rule lets it in. When
+        // the firewall blocks it, every TCP connection stalls and Windows'
+        // dead-gateway detection silently routes around the tunnel. The
+        // userspace stack has no such dependency.
+        "stack": "gvisor",
+    });
+    // Bypassed destinations are left out of the adapter's routes, so Windows
+    // sends them out the normal connection and the engine never sees them.
+    // Going direct through the adapter isn't the same: the engine re-creates
+    // each connection from its own socket, so apps see the adapter's address
+    // as their own and the outside sees a different port. Peer-to-peer apps
+    // (remote desktop, games) advertise that address and fail to connect.
+    if !routing.bypass_ips.is_empty() {
+        tun["route_exclude_address"] = json!(nets(&routing.bypass_ips));
+    }
+
     Ok(json!({
         "log": { "level": opts.log_level, "timestamp": false },
         "dns": dns,
         "endpoints": endpoints,
-        "inbounds": [{
-            "type": "tun",
-            "tag": "tun-in",
-            "interface_name": opts.interface_name,
-            // Always both families: with strict_route, a TUN without IPv6
-            // makes sing-box block all IPv6, including ::1 loopback (which
-            // breaks local dev servers). IPv-6-less hosts are handled by the
-            // route rules and DNS strategy instead.
-            "address": [TUN_ADDRESS_V4, TUN_ADDRESS_V6],
-            "mtu": 9000,
-            "auto_route": true,
-            "strict_route": true,
-            // The default "mixed" stack hands TCP to Windows through a local
-            // listener, which only works if a firewall rule lets it in. When
-            // the firewall blocks it, every TCP connection stalls and Windows'
-            // dead-gateway detection silently routes around the tunnel. The
-            // userspace stack has no such dependency.
-            "stack": "gvisor",
-        }],
+        "inbounds": [tun],
         "outbounds": [{ "type": "direct", "tag": DIRECT_TAG }],
         "route": {
             "auto_detect_interface": true,
@@ -191,6 +202,9 @@ fn route_rules(tunnel: &Tunnel, host_ipv6: bool, to_tunnel: &Value) -> Vec<Value
         rules.push(json!({ "process_path_regex": regexes(&routing.bypass_apps), "outbound": DIRECT_TAG }));
     }
     if !routing.bypass_ips.is_empty() {
+        // These normally never reach the adapter (see route_exclude_address),
+        // but anything that still does, such as an app bound to the adapter's
+        // address, must not end up in the tunnel.
         rules.push(json!({ "ip_cidr": nets(&routing.bypass_ips), "outbound": DIRECT_TAG }));
     }
     rules.extend(tunnel_rules(tunnel, to_tunnel));
@@ -342,6 +356,25 @@ mod tests {
         assert_eq!(config["endpoints"][0]["peers"][0]["address"], "vpn.example.com");
         assert_eq!(config["endpoints"][0]["peers"][0]["persistent_keepalive_interval"], 25);
         assert_eq!(config["endpoints"][0]["inet4_bind_address"], "0.0.0.0");
+    }
+
+    #[test]
+    fn bypassed_destinations_skip_the_adapter() {
+        let routing = Routing {
+            bypass_ips: vec!["203.0.113.7/32".parse().unwrap(), "2001:db8::/32".parse().unwrap()],
+            ..Routing::default()
+        };
+        let t = tunnel(routing, &["10.8.0.2/24"]);
+        let config = build_config(&t, &opts()).unwrap();
+        assert_eq!(config["inbounds"][0]["route_exclude_address"], json!(["203.0.113.7/32", "2001:db8::/32"]));
+
+        // The kill switch keeps them direct too.
+        let blocked = build_config(&t, &EngineOptions { mode: EngineMode::Blocked, ..opts() }).unwrap();
+        assert_eq!(blocked["inbounds"], config["inbounds"]);
+
+        // Nothing to exclude: the key is left out.
+        let config = build_config(&tunnel(Routing::default(), &["10.8.0.2/24"]), &opts()).unwrap();
+        assert!(config["inbounds"][0].get("route_exclude_address").is_none());
     }
 
     #[test]
