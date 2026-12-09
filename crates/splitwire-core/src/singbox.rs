@@ -244,14 +244,6 @@ fn route_rules(tunnel: &Tunnel, domains: &[String], bypass: &[IpNet], host_ipv6:
         // address, must not end up in the tunnel.
         rules.push(json!({ "ip_cidr": nets(bypass), "outbound": DIRECT_TAG }));
     }
-    if !routing.bypass_hosts.is_empty() {
-        // A host's new address reaches the adapter until the service has
-        // looked it up again. Recognized by name, it still goes direct.
-        let mut hosts: Vec<String> = routing.bypass_hosts.iter().map(|h| normalize_domain(h)).collect();
-        hosts.sort();
-        hosts.dedup();
-        rules.push(json!({ "domain": hosts, "outbound": DIRECT_TAG }));
-    }
     let scopes = match routing.app_mode {
         // Every app is in scope already, so domains add nothing.
         AppMode::All => vec![Scope::AllApps],
@@ -456,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn bypassed_hosts_skip_the_adapter_by_address_and_go_direct_by_name() {
+    fn bypassed_hosts_skip_the_adapter_by_address() {
         let routing = Routing {
             bypass_ips: vec!["203.0.113.7/32".parse().unwrap()],
             bypass_hosts: vec!["Home.Example.net.".into(), "home.example.net".into()],
@@ -471,17 +463,13 @@ mod tests {
         let excluded = json!(["203.0.113.7/32", "198.51.100.20/32"]);
         assert_eq!(config["inbounds"][0]["route_exclude_address"], excluded);
 
-        // Both go direct before anything can pick the tunnel.
+        // They go direct before anything can pick the tunnel. Only by
+        // address: a name (TLS server name, HTTP host) is whatever the app
+        // says it is, so matching it would let any app out of the tunnel.
         let rules = config["route"]["rules"].as_array().unwrap();
         assert_eq!(rules[1], json!({ "ip_cidr": excluded, "outbound": DIRECT_TAG }));
-        assert_eq!(rules[2], json!({ "domain": ["home.example.net"], "outbound": DIRECT_TAG }));
+        assert!(!config.to_string().contains("home.example.net"));
         assert_eq!(rules.last().unwrap()["outbound"], TUNNEL_TAG);
-
-        // A host that hasn't resolved still goes direct by name.
-        let routing = Routing { bypass_hosts: vec!["home.example.net".into()], ..Routing::default() };
-        let config = build_config(&tunnel(routing, &["10.8.0.2/24"]), &opts()).unwrap();
-        assert!(config["inbounds"][0].get("route_exclude_address").is_none());
-        assert_eq!(config["route"]["rules"][1]["domain"], json!(["home.example.net"]));
     }
 
     #[test]

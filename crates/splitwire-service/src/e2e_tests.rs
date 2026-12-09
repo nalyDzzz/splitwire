@@ -491,8 +491,8 @@ async fn supervisor_reconnects_without_blocking_when_the_kill_switch_is_off() {
 
 /// Direct destination hostnames: the addresses found when connecting are left
 /// out of the adapter's routes, a name that can't be looked up doesn't stop
-/// the tunnel, and a new address restarts the engine, but no more often than
-/// the restart gap allows.
+/// the tunnel, answers that only the tunnel can reach are ignored, and a new
+/// address restarts the engine, but no more often than the restart gap allows.
 #[tokio::test(flavor = "multi_thread")]
 async fn supervisor_follows_direct_destination_hostnames() {
     let Some(fixture) = Fixture::new() else { return };
@@ -515,7 +515,8 @@ async fn supervisor_follows_direct_destination_hostnames() {
     assert_eq!(engine.last_engine_pid(), Some(first), "restarted without a new address");
 
     // The other name resolves now: the engine restarts to leave it out too.
-    engine.answer_lookups("later.example.test", Some(vec![ip("198.51.100.20")]));
+    // Loopback and the tunnel's own network are never left out.
+    engine.answer_lookups("later.example.test", Some(vec![ip("198.51.100.20"), ip("127.0.0.1"), ip("10.99.0.7")]));
     wait_until(&engine, "a restart for the new address", |e| {
         e.status().state == ConnectionState::Connected && e.last_engine_pid() != Some(first)
     })
@@ -526,7 +527,7 @@ async fn supervisor_follows_direct_destination_hostnames() {
     let echo = fixture.echo;
     tokio::task::spawn_blocking(move || echo_through(socks_port, echo)).await.unwrap().expect("echo after the restart");
 
-    // Another new address within the gap waits for it. Old addresses stay.
+    // Another new address within the gap waits for it. It replaces the old one.
     let second = engine.last_engine_pid().unwrap();
     engine.answer_lookups("home.example.test", Some(vec![ip("192.0.2.11")]));
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -535,7 +536,7 @@ async fn supervisor_follows_direct_destination_hostnames() {
         e.status().state == ConnectionState::Connected && e.last_engine_pid() != Some(second)
     })
     .await;
-    assert_eq!(engine.last_engine_bypass(), [ip("192.0.2.10"), ip("192.0.2.11"), ip("198.51.100.20")]);
+    assert_eq!(engine.last_engine_bypass(), [ip("192.0.2.11"), ip("198.51.100.20")]);
 
     engine.disconnect().await;
     assert_eq!(engine.status().state, ConnectionState::Disconnected);

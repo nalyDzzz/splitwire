@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
-use splitwire_core::consts::TUN_INTERFACE_NAME;
+use ipnet::IpNet;
+use splitwire_core::consts::{TUN_ADDRESS_V4, TUN_ADDRESS_V6, TUN_INTERFACE_NAME};
 use splitwire_core::ipc::{
     Blocking, ConnectOptions, ConnectionState, Connection, EngineStatus, Health, LogEntry, LogLevel, LogSource,
     Reconnect, Route, RouteTraffic, Traffic,
@@ -35,6 +36,10 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Lookup timeout when an earlier address can stand in, so a DNS outage
 /// barely delays a reconnect.
 const RELOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Most addresses one Direct destination hostname can leave out of the
+/// adapter's routes, so a name with many, or a hostile resolver, can't
+/// flood them.
+const HOST_ADDRESS_LIMIT: usize = 16;
 
 /// Fetched through the tunnel to prove traffic gets through. Returns an
 /// empty 204, the same check browsers use for captive portals.
@@ -230,8 +235,8 @@ impl Engine {
         let probe = options.health_check && probes_internet(&tunnel);
         let host_ipv6 = host_has_ipv6();
         let mut lookups = Lookups { peer: PeerAddress::new(&tunnel)?, hosts: BypassHosts::new(&tunnel) };
-        let (peer, found) = tokio::join!(lookups.peer.resolve(true, &core.logs), lookups.hosts.lookup(core));
-        for (host, addresses) in lookups.hosts.take_new(&found) {
+        let (peer, ()) = tokio::join!(lookups.peer.resolve(true, &core.logs), lookups.hosts.lookup(core));
+        for (host, addresses) in lookups.hosts.apply() {
             core.logs.info(format!("Direct destination {host}: {}", list(&addresses)));
         }
         let started = match peer {
@@ -318,10 +323,9 @@ async fn supervise(
                     core.stop(running).await;
                     return;
                 }
-                found = lookups.hosts.recheck(&core, recheck_in) => {
-                    let new = lookups.hosts.take_new(&found);
-                    if !new.is_empty() {
-                        break Some(new);
+                () = lookups.hosts.recheck(&core, recheck_in) => {
+                    if lookups.hosts.changed() {
+                        break Some(lookups.hosts.apply());
                     }
                 }
             }
@@ -764,13 +768,18 @@ struct Lookups {
 /// them up itself, then again every few minutes in case they change (dynamic
 /// DNS).
 struct BypassHosts {
-    hosts: Vec<String>,
-    /// Every address found so far, which the engine leaves out of the
-    /// adapter's routes. Old addresses stay: leaving out one too many is
-    /// harmless, while dropping one would cost an engine restart.
+    /// Each host with the addresses it last resolved to. A failed lookup
+    /// keeps the previous ones.
+    hosts: Vec<(String, Vec<IpAddr>)>,
+    /// The addresses the running engine leaves out of the adapter's routes.
     applied: Vec<IpAddr>,
+    /// Never left out, whatever a lookup says: the tunnel's own network and
+    /// DNS servers, which only it can reach, and the adapter's addresses.
+    reserved: Vec<IpNet>,
     /// Hosts whose last lookup failed, so a lasting failure is logged once.
     failing: Vec<String>,
+    /// Answers already reported as ignored, so each is logged once.
+    ignored: Vec<IpAddr>,
 }
 
 impl BypassHosts {
@@ -778,31 +787,37 @@ impl BypassHosts {
         let mut hosts: Vec<String> = tunnel.routing.bypass_hosts.iter().map(|h| normalize_domain(h)).collect();
         hosts.sort();
         hosts.dedup();
-        Self { hosts, applied: Vec::new(), failing: Vec::new() }
+        let mut reserved: Vec<IpNet> = tunnel.interface.addresses.iter().map(IpNet::trunc).collect();
+        reserved.extend(tunnel.interface.dns.iter().map(|ip| IpNet::from(*ip)));
+        reserved.extend([TUN_ADDRESS_V4, TUN_ADDRESS_V6].iter().filter_map(|a| a.parse::<IpNet>().ok()).map(|n| n.trunc()));
+        Self {
+            hosts: hosts.into_iter().map(|h| (h, Vec::new())).collect(),
+            applied: Vec::new(),
+            reserved,
+            failing: Vec::new(),
+            ignored: Vec::new(),
+        }
     }
 
     fn applied(&self) -> &[IpAddr] {
         &self.applied
     }
 
-    /// Looks every host up at once. Returns the addresses of those that
-    /// answered.
-    async fn lookup(&mut self, core: &Arc<Core>) -> Vec<(String, Vec<IpAddr>)> {
+    /// Looks every host up at once, and keeps what each one resolves to.
+    async fn lookup(&mut self, core: &Arc<Core>) {
         let mut lookups = tokio::task::JoinSet::new();
-        for host in &self.hosts {
+        for (index, (host, _)) in self.hosts.iter().enumerate() {
             let (core, host) = (core.clone(), host.clone());
-            lookups.spawn(async move {
-                let result = core.lookup_host(&host).await;
-                (host, result)
-            });
+            lookups.spawn(async move { (index, core.lookup_host(&host).await) });
         }
-        let mut found = Vec::new();
         while let Some(joined) = lookups.join_next().await {
-            let Ok((host, result)) = joined else { continue };
+            let Ok((index, result)) = joined else { continue };
+            let host = self.hosts[index].0.clone();
             match result {
                 Ok(addresses) => {
                     self.failing.retain(|h| *h != host);
-                    found.push((host, addresses));
+                    let usable = self.usable(&host, addresses, &core.logs);
+                    self.hosts[index].1 = usable;
                 }
                 Err(error) => {
                     if !self.failing.contains(&host) {
@@ -812,32 +827,70 @@ impl BypassHosts {
                 }
             }
         }
-        found.sort();
-        found
+    }
+
+    /// Drops answers that must not, or can't usefully, go direct, and caps
+    /// how many one host contributes.
+    fn usable(&mut self, host: &str, addresses: Vec<IpAddr>, logs: &LogBuffer) -> Vec<IpAddr> {
+        let mut usable = Vec::new();
+        for ip in addresses {
+            let reason = if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+                Some("not a destination")
+            } else if self.reserved.iter().any(|net| net.contains(&ip)) {
+                Some("only reachable through the tunnel")
+            } else if usable.len() == HOST_ADDRESS_LIMIT {
+                Some("over the limit of addresses for one name")
+            } else {
+                None
+            };
+            match reason {
+                None => usable.push(ip),
+                Some(reason) if !self.ignored.contains(&ip) => {
+                    logs.warn(format!("Ignoring {ip} for Direct destination {host}: {reason}"));
+                    self.ignored.push(ip);
+                }
+                Some(_) => {}
+            }
+        }
+        usable
     }
 
     /// Waits `wait`, then looks every host up. Never returns without hosts.
-    async fn recheck(&mut self, core: &Arc<Core>, wait: Duration) -> Vec<(String, Vec<IpAddr>)> {
+    async fn recheck(&mut self, core: &Arc<Core>, wait: Duration) {
         if self.hosts.is_empty() {
             std::future::pending::<()>().await;
         }
         tokio::time::sleep(wait).await;
-        self.lookup(core).await
+        self.lookup(core).await;
     }
 
-    /// Adds the addresses in `found` that aren't applied yet, and returns
-    /// them by host.
-    fn take_new(&mut self, found: &[(String, Vec<IpAddr>)]) -> Vec<(String, Vec<IpAddr>)> {
-        let mut new = Vec::new();
-        for (host, addresses) in found {
-            let fresh: Vec<IpAddr> = addresses.iter().filter(|a| !self.applied.contains(a)).copied().collect();
-            if !fresh.is_empty() {
-                self.applied.extend(&fresh);
-                new.push((host.clone(), fresh));
-            }
-        }
-        self.applied.sort();
-        self.applied.dedup();
+    /// Every address the hosts resolve to now.
+    fn current(&self) -> Vec<IpAddr> {
+        let mut all: Vec<IpAddr> = self.hosts.iter().flat_map(|(_, addresses)| addresses.iter().copied()).collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Whether a host resolves to an address the running engine doesn't
+    /// leave out yet. Addresses it no longer has don't count: leaving one too
+    /// many out is harmless, and not worth cutting every connection for.
+    fn changed(&self) -> bool {
+        self.current().iter().any(|ip| !self.applied.contains(ip))
+    }
+
+    /// Makes the current addresses the ones engines leave out from now on.
+    /// Returns, by host, those that weren't before.
+    fn apply(&mut self) -> Vec<(String, Vec<IpAddr>)> {
+        let new = self
+            .hosts
+            .iter()
+            .map(|(host, addresses)| {
+                (host.clone(), addresses.iter().filter(|ip| !self.applied.contains(ip)).copied().collect::<Vec<_>>())
+            })
+            .filter(|(_, fresh)| !fresh.is_empty())
+            .collect();
+        self.applied = self.current();
         new
     }
 }
@@ -1255,6 +1308,43 @@ mod tests {
             download: down,
             started_at: None,
         }
+    }
+
+    #[test]
+    fn host_answers_skip_tunnel_only_addresses_are_capped_and_replace_old_ones() {
+        let tunnel: Tunnel = serde_json::from_value(serde_json::json!({
+            "id": "t",
+            "name": "t",
+            "interface": { "privateKey": "unused", "addresses": ["10.8.0.2/24"], "dns": ["10.8.0.1", "9.9.9.9"] },
+            "peer": { "publicKey": "unused", "endpoint": "vpn.example.com:51820", "allowedIps": ["0.0.0.0/0"] },
+            "routing": { "bypassHosts": ["Home.Example.net", "home.example.net."] },
+        }))
+        .unwrap();
+        let mut hosts = BypassHosts::new(&tunnel);
+        assert_eq!(hosts.hosts.len(), 1);
+        let logs = LogBuffer::new();
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+
+        // Loopback, the tunnel's network and DNS servers, and the adapter's
+        // own addresses never go direct.
+        let answers = ["0.0.0.0", "127.0.0.1", "224.0.0.1", "10.8.0.9", "9.9.9.9", "198.18.0.2", "::1", "203.0.113.7"];
+        let usable = hosts.usable("home.example.net", answers.iter().map(|a| ip(a)).collect(), &logs);
+        assert_eq!(usable, [ip("203.0.113.7")]);
+
+        let many: Vec<IpAddr> = (1..=40).map(|n| IpAddr::V4(Ipv4Addr::new(198, 51, 100, n))).collect();
+        assert_eq!(hosts.usable("home.example.net", many, &logs).len(), HOST_ADDRESS_LIMIT);
+
+        // A new address replaces the old one; losing one alone changes nothing.
+        hosts.hosts[0].1 = vec![ip("203.0.113.7")];
+        assert!(hosts.changed());
+        assert_eq!(hosts.apply(), [("home.example.net".to_string(), vec![ip("203.0.113.7")])]);
+        assert!(!hosts.changed());
+        hosts.hosts[0].1 = vec![ip("203.0.113.8")];
+        assert!(hosts.changed());
+        hosts.apply();
+        assert_eq!(hosts.applied(), [ip("203.0.113.8")]);
+        hosts.hosts[0].1 = Vec::new();
+        assert!(!hosts.changed());
     }
 
     #[test]
