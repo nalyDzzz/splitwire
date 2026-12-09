@@ -33,9 +33,10 @@ export interface Peer {
 }
 
 /**
- * A connection is tunneled when its app is in scope (every app, or one of
- * `apps`), it isn't in `bypassApps`, its destination is inside the peer's
- * allowed IPs, and its destination isn't in `bypassIps`. Bypass rules win.
+ * A connection is tunneled when it's in scope (its app is every app or one of
+ * `apps`, or its destination is one of `domains`), its app isn't in
+ * `bypassApps`, its destination is inside the peer's allowed IPs, and its
+ * destination isn't in `bypassIps`. Bypass rules win.
  */
 export interface Routing {
   appMode: AppMode;
@@ -45,6 +46,12 @@ export interface Routing {
   bypassApps: AppRule[];
   /** CIDR strings that never use the tunnel. */
   bypassIps: string[];
+  /**
+   * Domains, and their subdomains, that use the tunnel whichever app connects
+   * to them. Their lookups go to the tunnel's DNS server, if it has one, even
+   * when dnsMode is "system". Lowercase, like "corp.example.com".
+   */
+  domains: string[];
   dnsMode: DnsMode;
   /**
    * While the tunnel is down and the service is bringing it back, block the
@@ -57,9 +64,9 @@ export interface Routing {
 export type AppMode = "all" | "selected";
 
 /**
- * Windows resolves DNS for all apps in one system service, so this is
- * all-or-nothing. "system": normal network DNS. "tunnel": every lookup goes
- * to the tunnel's DNS servers through the tunnel.
+ * Windows resolves DNS for all apps in one system service, so this can't be
+ * set per app. "system": normal network DNS, except for `domains`. "tunnel":
+ * every lookup goes to the tunnel's DNS servers through the tunnel.
  */
 export type DnsMode = "system" | "tunnel";
 

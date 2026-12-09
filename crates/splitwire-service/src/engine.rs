@@ -255,6 +255,10 @@ impl Engine {
         };
         self.core.set_status(|s| s.state = ConnectionState::Disconnecting);
         session.stop().await;
+        // Answers from the tunnel's DNS, like internal addresses for names
+        // that resolve differently outside, would otherwise linger.
+        #[cfg(windows)]
+        crate::win::flush_dns_cache();
         self.core.set_status(|s| *s = EngineStatus::disconnected());
         self.core.logs.info("Disconnected");
     }
@@ -535,6 +539,15 @@ impl Core {
             Ok(Ok(())) => {
                 running.started = Instant::now();
                 if mode == EngineMode::Tunnel {
+                    // Names Windows looked up before the engine was up never
+                    // went through it, so the engine can't tell which domain
+                    // their addresses belong to, and lookups meant for the
+                    // tunnel's DNS were answered by the normal network.
+                    // Make apps look them up again.
+                    #[cfg(windows)]
+                    if !crate::win::flush_dns_cache() {
+                        self.logs.warn("Couldn't clear the Windows DNS cache; names looked up before connecting may not route as set up until they expire");
+                    }
                     let api = ClashApi::new(api_listen, &api_secret);
                     running.tasks.push(tokio::spawn(poll_stats(api, self.shared.clone(), running.exited.clone(), generation)));
                     if probe {

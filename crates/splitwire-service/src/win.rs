@@ -146,3 +146,15 @@ pub fn is_elevated() -> bool {
         ok && elevation.TokenIsElevated != 0
     }
 }
+
+/// Empties Windows' DNS cache, like `ipconfig /flushdns`. Returns whether it
+/// worked.
+pub fn flush_dns_cache() -> bool {
+    // Exported by dnsapi.dll since Windows 2000, but not in the SDK's
+    // import library, so it's linked by name.
+    #[link(name = "dnsapi", kind = "raw-dylib")]
+    extern "system" {
+        fn DnsFlushResolverCache() -> BOOL;
+    }
+    unsafe { DnsFlushResolverCache() }.as_bool()
+}

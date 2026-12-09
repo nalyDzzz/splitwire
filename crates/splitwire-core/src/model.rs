@@ -49,10 +49,10 @@ pub struct Peer {
 
 /// Which traffic goes through the tunnel.
 ///
-/// A connection is tunneled when its app is in scope (every app, or one of
-/// `apps`), its app is not in `bypass_apps`, its destination is inside the
-/// peer's allowed IPs, and its destination is not in `bypass_ips`.
-/// Bypass rules always win.
+/// A connection is tunneled when it's in scope (its app is every app or one
+/// of `apps`, or its destination is one of `domains`), its app is not in
+/// `bypass_apps`, its destination is inside the peer's allowed IPs, and its
+/// destination is not in `bypass_ips`. Bypass rules always win.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Routing {
@@ -63,6 +63,10 @@ pub struct Routing {
     pub bypass_apps: Vec<AppRule>,
     /// Destinations that never use the tunnel.
     pub bypass_ips: Vec<IpNet>,
+    /// Domains, and their subdomains, that use the tunnel whichever app
+    /// connects to them. Their lookups go to the tunnel's DNS server, if it
+    /// has one, even when `dns_mode` is [`DnsMode::System`].
+    pub domains: Vec<String>,
     pub dns_mode: DnsMode,
     /// While the tunnel is down and the service is bringing it back, block
     /// the traffic that would have used it instead of letting it go direct.
@@ -76,6 +80,7 @@ impl Default for Routing {
             apps: Vec::new(),
             bypass_apps: Vec::new(),
             bypass_ips: Vec::new(),
+            domains: Vec::new(),
             dns_mode: DnsMode::System,
             kill_switch: false,
         }
@@ -92,7 +97,8 @@ pub enum AppMode {
 }
 
 /// Where DNS lookups go. Windows resolves names for every app in one system
-/// service, so this can't be decided per app.
+/// service, so this can't be decided per app. [`Routing::domains`] are the
+/// exception: they always use the tunnel's DNS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DnsMode {
@@ -219,6 +225,35 @@ fn escape_regex(text: &str) -> String {
     out
 }
 
+/// The form of a domain that rules match: lowercase, without a leading `*.`
+/// or surrounding dots. `*.Example.com.` becomes `example.com`.
+pub fn normalize_domain(input: &str) -> String {
+    let value = input.trim();
+    let value = value.strip_prefix("*.").unwrap_or(value);
+    value.trim_matches('.').to_ascii_lowercase()
+}
+
+/// Checks a domain for [`Routing::domains`], after [`normalize_domain`].
+pub fn check_domain(input: &str) -> Result<(), &'static str> {
+    let domain = normalize_domain(input);
+    if domain.is_empty() {
+        return Err("Domain is empty");
+    }
+    if domain.parse::<IpAddr>().is_ok() {
+        return Err("Use a domain name here, not an IP address");
+    }
+    let valid_label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    if domain.len() > 253 || !domain.split('.').all(valid_label) {
+        return Err("Enter a domain like corp.example.com");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "camelCase")]
 #[error("{field}: {message}")]
@@ -334,6 +369,11 @@ impl Tunnel {
         for (i, rule) in self.routing.bypass_apps.iter().enumerate() {
             rule.validate(&format!("routing.bypassApps.{i}"), &mut errors);
         }
+        for (i, domain) in self.routing.domains.iter().enumerate() {
+            if let Err(message) = check_domain(domain) {
+                err(&mut errors, &format!("routing.domains.{i}"), message);
+            }
+        }
 
         if errors.is_empty() {
             Ok(())
@@ -404,6 +444,7 @@ mod tests {
             },
             routing: Routing {
                 apps: vec![AppRule::name(r"C:\x\node.exe")],
+                domains: vec!["corp.example.com".into(), "10.0.0.1".into()],
                 ..Routing::default()
             },
         };
@@ -417,8 +458,22 @@ mod tests {
                 "interface.mtu",
                 "peer.endpoint",
                 "peer.allowedIps",
-                "routing.apps.0"
+                "routing.apps.0",
+                "routing.domains.1"
             ]
         );
+    }
+
+    #[test]
+    fn domains_are_normalized_and_checked() {
+        assert_eq!(normalize_domain(" *.Corp.Example.COM. "), "corp.example.com");
+        assert_eq!(normalize_domain(".lan"), "lan");
+        for ok in ["corp.example.com", "*.example.com", "lan", "_ldap._tcp.corp", "xn--bcher-kva.example"] {
+            assert!(check_domain(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "*.", "10.0.0.1", "::1", "exa mple.com", "-bad.com", "a..b", "https://x.com", "x.com/path"] {
+            assert!(check_domain(bad).is_err(), "{bad}");
+        }
+        assert!(check_domain(&format!("{}.com", "a".repeat(64))).is_err());
     }
 }

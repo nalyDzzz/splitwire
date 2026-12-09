@@ -5,11 +5,13 @@
 //! using Splitwire's generated config with the TUN inbound swapped for a
 //! local SOCKS inbound. A TCP echo through the client must travel over a
 //! real WireGuard handshake, and the Clash API must report it as tunneled.
+//! The server also answers DNS for [`TUNNEL_ONLY_NAME`], but only to lookups
+//! that come through the tunnel.
 //!
 //! Skipped when sing-box isn't available (run `pnpm fetch:engine`).
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -23,6 +25,11 @@ use splitwire_core::singbox::{build_config, EngineMode, EngineOptions, TUNNEL_TA
 use crate::clash::ClashApi;
 use crate::engine::Engine as Supervisor;
 use crate::firewall::fake::FakeFirewall;
+
+/// A name only the WireGuard server's DNS knows. It resolves to the echo server.
+const TUNNEL_ONLY_NAME: &str = "echo.corp.test";
+/// The server's address inside the tunnel, where it answers DNS.
+const SERVER_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 1);
 
 struct Process(Child);
 
@@ -78,13 +85,22 @@ impl Fixture {
             &exe,
             &json!({
                 "log": { "level": "warn" },
+                "dns": {
+                    "servers": [{ "type": "local", "tag": "local" }],
+                    "rules": [{
+                        "domain": [TUNNEL_ONLY_NAME],
+                        "action": "predefined",
+                        "answer": [format!("{TUNNEL_ONLY_NAME}. IN A {lan_ip}")],
+                    }],
+                },
                 "endpoints": [{
-                    "type": "wireguard", "tag": "wg-server", "address": ["10.99.0.1/24"],
+                    "type": "wireguard", "tag": "wg-server", "address": [format!("{SERVER_TUNNEL_IP}/24")],
                     "private_key": server_key, "listen_port": wg_port,
                     "peers": [{ "public_key": keys::public_key(&client_key).unwrap(), "allowed_ips": ["10.99.0.2/32"] }],
                 }],
                 "outbounds": [{ "type": "direct", "tag": "direct" }],
-                "route": { "final": "direct" },
+                // Lookups sent to the server's tunnel address arrive here.
+                "route": { "rules": [{ "port": 53, "action": "hijack-dns" }], "final": "direct" },
             }),
         );
 
@@ -195,6 +211,64 @@ fn echo_through(proxy_port: u16, target: SocketAddr) -> Result<(), String> {
     Ok(())
 }
 
+/// Asks the DNS server on `127.0.0.1:port` for `name`'s IPv4 address. Retries
+/// for a while: the first lookup waits on the WireGuard handshake.
+fn resolve_a(port: u16, name: &str) -> Result<Ipv4Addr, String> {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut query = vec![0x5a, 0x17, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]); // end of name, type A, class IN
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last_error = String::from("no answer");
+    while Instant::now() < deadline {
+        socket.send_to(&query, (Ipv4Addr::LOCALHOST, port)).unwrap();
+        let mut buf = [0u8; 512];
+        match socket.recv(&mut buf) {
+            Ok(n) => match first_a_record(&buf[..n]) {
+                Some(ip) => return Ok(ip),
+                None => last_error = format!("answer without an A record (rcode {})", buf.get(3).map_or(0, |b| b & 0x0f)),
+            },
+            Err(e) => last_error = e.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(last_error)
+}
+
+/// The first A record in the answer section of a DNS response.
+fn first_a_record(msg: &[u8]) -> Option<Ipv4Addr> {
+    let skip_name = |mut i: usize| -> Option<usize> {
+        loop {
+            let len = *msg.get(i)? as usize;
+            if len == 0 {
+                return Some(i + 1);
+            }
+            if len & 0xc0 == 0xc0 {
+                return Some(i + 2); // compression pointer
+            }
+            i += 1 + len;
+        }
+    };
+    let answers = u16::from_be_bytes([*msg.get(6)?, *msg.get(7)?]);
+    let mut i = skip_name(12)? + 4; // question: name, type, class
+    for _ in 0..answers {
+        i = skip_name(i)?;
+        let kind = u16::from_be_bytes([*msg.get(i)?, *msg.get(i + 1)?]);
+        let len = u16::from_be_bytes([*msg.get(i + 8)?, *msg.get(i + 9)?]) as usize;
+        let data = msg.get(i + 10..i + 10 + len)?;
+        if kind == 1 && len == 4 {
+            return Some(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+        }
+        i += 10 + len;
+    }
+    None
+}
+
 fn kill_process(pid: u32) {
     let status = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).stdout(Stdio::null()).status().unwrap();
     assert!(status.success(), "couldn't kill engine {pid}");
@@ -259,6 +333,69 @@ fn tcp_round_trips_through_a_real_wireguard_tunnel() {
     fixture.server.take();
     std::thread::sleep(Duration::from_millis(300));
     assert!(api.delay(TUNNEL_TAG, crate::engine::HEALTH_URL, 2000).is_err(), "probe passed with the server down");
+
+    drop(stream);
+    drop(client);
+}
+
+/// A tunnel domain resolves through the tunnel's DNS server, and connections
+/// to it use the tunnel even though no selected app makes them. The same
+/// address goes direct while nothing has looked it up as that domain.
+#[test]
+fn tunnel_domains_resolve_and_route_through_the_tunnel() {
+    let Some(fixture) = Fixture::new() else { return };
+    let mut tunnel = fixture.tunnel.clone();
+    tunnel.interface.dns = vec![IpAddr::V4(SERVER_TUNNEL_IP)];
+    tunnel.routing = Routing { app_mode: AppMode::Selected, domains: vec!["corp.test".into()], ..Routing::default() };
+
+    let api_port = free_port();
+    let socks_port = free_port();
+    let dns_port = free_udp_port();
+    let mut config = build_config(
+        &tunnel,
+        &EngineOptions {
+            mode: EngineMode::Tunnel,
+            interface_name: "unused".into(),
+            api_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, api_port)),
+            api_secret: "e2e".into(),
+            log_level: "warn".into(),
+            host_ipv6: crate::engine::host_has_ipv6(),
+            peer_address: None,
+        },
+    )
+    .unwrap();
+    // The TUN would hand Windows' lookups to the engine's DNS; a local DNS
+    // listener stands in for it.
+    config["inbounds"] = json!([
+        socks_inbound(socks_port),
+        { "type": "direct", "tag": "dns-in", "listen": "127.0.0.1", "listen_port": dns_port, "network": "udp" },
+    ]);
+    config["route"]["rules"].as_array_mut().unwrap().insert(0, json!({ "inbound": "dns-in", "action": "hijack-dns" }));
+    let client = start(&fixture.exe, &config);
+    wait_for_port(socks_port);
+    let api = ClashApi::new(SocketAddr::from((Ipv4Addr::LOCALHOST, api_port)), "e2e");
+    let route_to_echo = || {
+        let snapshot = api.connections().unwrap();
+        snapshot.connections.iter().find(|c| c.port == fixture.echo.port()).map(|c| c.route)
+    };
+
+    // Not looked up as a tunnel domain yet: an ordinary direct connection.
+    let stream = socks_connect(socks_port, fixture.echo);
+    assert_eq!(route_to_echo(), Some(Route::Direct));
+    drop(stream);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while route_to_echo().is_some() {
+        assert!(Instant::now() < deadline, "direct connection never closed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Only the server inside the tunnel knows this name.
+    let resolved = resolve_a(dns_port, TUNNEL_ONLY_NAME).expect("lookup through the tunnel's DNS");
+    assert_eq!(IpAddr::V4(resolved), fixture.echo.ip());
+
+    echo_through(socks_port, fixture.echo).expect("echo to the tunnel domain");
+    let stream = socks_connect(socks_port, fixture.echo);
+    assert_eq!(route_to_echo(), Some(Route::Tunnel));
 
     drop(stream);
     drop(client);

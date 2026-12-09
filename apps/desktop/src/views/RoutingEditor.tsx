@@ -6,7 +6,7 @@ import { useState, type ReactNode } from "react";
 import { AppIcon } from "@/components/AppIcon";
 import { Button, Segmented, Switch } from "@/components/ui";
 import { plural } from "@/lib/format";
-import { KIND_LABEL, conflictKeys, isCidr, ruleIconPath, ruleKey, ruleLabel, toCidr } from "@/lib/rules";
+import { KIND_LABEL, conflictKeys, isCidr, parseDomain, ruleIconPath, ruleKey, ruleLabel, toCidr } from "@/lib/rules";
 import type { AppMode, AppRule, Routing, Tunnel } from "@/lib/types";
 import { useStore } from "@/store";
 
@@ -39,6 +39,11 @@ export function RoutingEditor({ tunnel }: { tunnel: Tunnel }) {
   const conflictRules = routing.apps.filter((r) => conflicts.has(ruleKey(r)));
   const fieldError = (list: ListName, index: number) =>
     errors?.find((e) => e.field === `routing.${list}.${index}`)?.message ?? null;
+  const domainError = errors?.find((e) => e.field.startsWith("routing.domains."));
+
+  const dnsServer = tunnel.interface.dns[0];
+  const allLookupsInTunnel = routing.dnsMode === "tunnel" && !!dnsServer;
+  const hasDomains = routing.domains.length > 0;
 
   return (
     <div className="flex max-w-[1080px] flex-col gap-9">
@@ -123,14 +128,41 @@ export function RoutingEditor({ tunnel }: { tunnel: Tunnel }) {
       </Section>
 
       <Section
+        tone="lamp"
+        title="Tunnel domains"
+        description="Any app that connects to these domains or their subdomains goes through the tunnel. Use it for internal sites, or sites you want to reach from the tunnel's network. Always direct apps still go direct."
+      >
+        <ChipInput
+          values={routing.domains}
+          onChange={(domains) => update((r) => ({ ...r, domains }))}
+          parse={(item) => {
+            const parsed = parseDomain(item);
+            return "domain" in parsed ? { value: parsed.domain } : parsed;
+          }}
+          placeholder="Add a domain, like corp.example.com"
+          error={domainError ? `${routing.domains[Number(domainError.field.split(".")[2])] ?? ""}: ${domainError.message}` : null}
+        />
+        {hasDomains && (
+          <p className="text-xs text-ink-3">
+            {routing.appMode === "all"
+            ? allLookupsInTunnel || !dnsServer
+              ? "Every app already uses the tunnel, so this list only matters with Only selected apps."
+              : `Every app already uses the tunnel, so here this only sends their lookups to ${dnsServer}.`
+            : allLookupsInTunnel
+              ? `Their names are looked up with ${dnsServer} through the tunnel, like every other name.`
+              : dnsServer
+                ? `Their names are looked up with ${dnsServer} through the tunnel, so internal names work. Other names use your normal DNS.`
+                : "This tunnel has no DNS server, so their names are looked up with your normal DNS. For internal names, add the tunnel's DNS server in WireGuard settings."}
+          </p>
+        )}
+      </Section>
+
+      <Section
         tone="track"
         title="Direct destinations"
         description="Traffic to these addresses goes straight out your normal connection, whichever app sends it. Add servers here for apps that only work with a fully direct connection, like remote desktop tools. Your local network already stays direct."
       >
-        <CidrInput
-          values={routing.bypassIps}
-          onChange={(bypassIps) => update((r) => ({ ...r, bypassIps }))}
-        />
+        <CidrInput values={routing.bypassIps} onChange={(bypassIps) => update((r) => ({ ...r, bypassIps }))} />
       </Section>
 
       <Section
@@ -146,16 +178,21 @@ export function RoutingEditor({ tunnel }: { tunnel: Tunnel }) {
               {routing.killSwitch
                 ? routing.appMode === "all"
                   ? "Only Always direct apps can connect until the tunnel is back."
-                  : "The apps above can't connect until the tunnel is back. Other apps keep working."
+                  : hasDomains
+                    ? "The apps and domains above can't connect until the tunnel is back. Everything else keeps working."
+                    : "The apps above can't connect until the tunnel is back. Other apps keep working."
                 : routing.appMode === "all"
                   ? "Off: apps use your normal connection until the tunnel is back."
-                  : "Off: the apps above use your normal connection until the tunnel is back."}
+                  : hasDomains
+                    ? "Off: the apps and domains above use your normal connection until the tunnel is back."
+                    : "Off: the apps above use your normal connection until the tunnel is back."}
             </p>
             {routing.killSwitch && (
               <p className="mt-1.5 text-xs text-ink-3">
                 For the second or two the engine takes to restart, all traffic is blocked.
-                {routing.dnsMode === "tunnel" && tunnel.interface.dns.length > 0 &&
-                  " DNS lookups are blocked too, since this tunnel sends them through the tunnel."}
+                {allLookupsInTunnel
+                  ? " DNS lookups are blocked too, since this tunnel sends them through the tunnel."
+                  : hasDomains && dnsServer && " Lookups for tunnel domains are blocked too."}
               </p>
             )}
           </div>
@@ -175,10 +212,12 @@ export function RoutingEditor({ tunnel }: { tunnel: Tunnel }) {
           <div>
             <p className="text-[13px] font-medium">Send DNS lookups through the tunnel</p>
             <p className="mt-0.5 text-xs text-ink-3">
-              {tunnel.interface.dns.length
+              {dnsServer
                 ? routing.dnsMode === "tunnel"
-                  ? `Every lookup goes to ${tunnel.interface.dns[0]} through the tunnel.`
-                  : `Lookups use your normal network's DNS. Turn on to use ${tunnel.interface.dns[0]} instead.`
+                  ? `Every lookup goes to ${dnsServer} through the tunnel.`
+                  : hasDomains
+                    ? `Lookups use your normal network's DNS, except for tunnel domains. Turn on to use ${dnsServer} for every lookup.`
+                    : `Lookups use your normal network's DNS. Turn on to use ${dnsServer} instead.`
                 : "Add a DNS server in WireGuard settings to use this."}
             </p>
           </div>
@@ -378,22 +417,55 @@ export function CidrInput({
   placeholder?: string;
   invalid?: boolean;
 }) {
+  return (
+    <ChipInput
+      values={values}
+      onChange={onChange}
+      placeholder={placeholder}
+      invalid={invalid}
+      parse={(item) => (isCidr(item) ? { value: toCidr(item) } : { error: `“${item}” isn't an IP address or CIDR range` })}
+    />
+  );
+}
+
+/**
+ * Chips typed or pasted as a list. `parse` turns each item into the value to
+ * keep, or explains what's wrong with it. `error` is shown when the input has
+ * none of its own, e.g. from saving.
+ */
+function ChipInput({
+  values,
+  onChange,
+  parse,
+  placeholder,
+  invalid,
+  error: savedError,
+}: {
+  values: string[];
+  onChange: (values: string[]) => void;
+  parse: (item: string) => { value: string } | { error: string };
+  placeholder: string;
+  invalid?: boolean;
+  error?: string | null;
+}) {
   const [draft, setDraft] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [inputError, setInputError] = useState<string | null>(null);
+  const error = inputError ?? savedError ?? null;
 
   const commit = () => {
     const items = draft.split(/[\s,]+/).filter(Boolean);
     if (!items.length) return;
-    const bad = items.find((item) => !isCidr(item));
-    if (bad) {
-      setError(`“${bad}” isn't an IP address or CIDR range`);
+    const parsed = items.map(parse);
+    const bad = parsed.find((p) => "error" in p);
+    if (bad && "error" in bad) {
+      setInputError(bad.error);
       return;
     }
     const next = [...values];
-    for (const item of items.map(toCidr)) if (!next.includes(item)) next.push(item);
+    for (const p of parsed) if ("value" in p && !next.includes(p.value)) next.push(p.value);
     onChange(next);
     setDraft("");
-    setError(null);
+    setInputError(null);
   };
 
   return (
@@ -425,7 +497,7 @@ export function CidrInput({
           spellCheck={false}
           onChange={(e) => {
             setDraft(e.target.value);
-            setError(null);
+            setInputError(null);
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === "," || e.key === " ") {

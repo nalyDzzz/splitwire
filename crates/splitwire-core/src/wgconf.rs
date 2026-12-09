@@ -2,7 +2,9 @@
 //!
 //! Besides the standard fields, import understands the split-tunneling
 //! extensions used by WireSock and TunnlTo (`AllowedApps`, `DisallowedApps`,
-//! `DisallowedIPs`), so existing TunnlTo tunnels carry over.
+//! `DisallowedIPs`), so existing TunnlTo tunnels carry over. Search domains
+//! in `DNS` become tunnel domains: names under them are meant to resolve
+//! through the tunnel.
 
 use std::fmt::Write as _;
 use std::net::IpAddr;
@@ -10,7 +12,9 @@ use std::net::IpAddr;
 use ipnet::IpNet;
 use serde::Serialize;
 
-use crate::model::{AppMode, AppRule, AppRuleKind, DnsMode, Interface, Peer, Routing, Tunnel};
+use crate::model::{
+    check_domain, normalize_domain, AppMode, AppRule, AppRuleKind, DnsMode, Interface, Peer, Routing, Tunnel,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +45,7 @@ struct Draft {
     private_key: Option<String>,
     addresses: Vec<IpNet>,
     dns: Vec<IpAddr>,
+    search_domains: Vec<String>,
     mtu: Option<u16>,
     public_key: Option<String>,
     preshared_key: Option<String>,
@@ -121,11 +126,12 @@ pub fn parse(text: &str, name: &str) -> Result<ImportedTunnel, ParseError> {
             }
             (Section::Interface, "dns") => {
                 for item in list(value) {
-                    match item.parse::<IpAddr>() {
-                        Ok(ip) => draft.dns.push(ip),
-                        Err(_) => warnings.push(format!(
-                            "DNS search domain \"{item}\" isn't supported yet and was skipped"
-                        )),
+                    if let Ok(ip) = item.parse::<IpAddr>() {
+                        draft.dns.push(ip);
+                    } else if check_domain(item).is_ok() {
+                        draft.search_domains.push(normalize_domain(item));
+                    } else {
+                        warnings.push(format!("\"{item}\" in DNS isn't an IP address or domain and was skipped"));
                     }
                 }
             }
@@ -213,6 +219,7 @@ pub fn parse(text: &str, name: &str) -> Result<ImportedTunnel, ParseError> {
             apps: draft.allowed_apps,
             bypass_apps: draft.disallowed_apps,
             bypass_ips: draft.disallowed_ips,
+            domains: draft.search_domains,
             dns_mode,
             kill_switch: false,
         },
@@ -254,7 +261,8 @@ fn app_rule_from_wiresock(value: &str) -> AppRule {
 }
 
 /// Writes a standard WireGuard `.conf`. With `include_app_rules`, also writes
-/// WireSock-style `AllowedApps`/`DisallowedApps`/`DisallowedIPs` lines.
+/// WireSock-style `AllowedApps`/`DisallowedApps`/`DisallowedIPs` lines, and
+/// tunnel domains as DNS search domains.
 pub fn to_conf(tunnel: &Tunnel, include_app_rules: bool) -> String {
     let join = |items: Vec<String>| items.join(", ");
     let mut out = String::new();
@@ -265,7 +273,12 @@ pub fn to_conf(tunnel: &Tunnel, include_app_rules: bool) -> String {
     let _ = writeln!(out, "PrivateKey = {}", i.private_key);
     let _ = writeln!(out, "Address = {}", join(i.addresses.iter().map(ToString::to_string).collect()));
     if !i.dns.is_empty() {
-        let _ = writeln!(out, "DNS = {}", join(i.dns.iter().map(ToString::to_string).collect()));
+        let mut dns: Vec<String> = i.dns.iter().map(ToString::to_string).collect();
+        // Other clients read these as search domains, which is how they came in.
+        if include_app_rules {
+            dns.extend(tunnel.routing.domains.iter().cloned());
+        }
+        let _ = writeln!(out, "DNS = {}", join(dns));
     }
     if let Some(mtu) = i.mtu {
         let _ = writeln!(out, "MTU = {mtu}");
@@ -364,9 +377,10 @@ mod tests {
         );
         assert_eq!(t.routing.bypass_apps.len(), 2);
         assert_eq!(t.routing.bypass_ips[0].to_string(), "10.0.0.5/32");
+        assert_eq!(t.routing.domains, ["corp.example"]);
 
         let warnings = imported.warnings.join("\n");
-        assert!(warnings.contains("corp.example"), "{warnings}");
+        assert!(!warnings.contains("corp.example"), "{warnings}");
         assert!(warnings.contains("httpd.exe\" is in both"), "{warnings}");
         assert!(warnings.contains("PostUp"), "{warnings}");
         assert!(t.validate().is_ok(), "{:?}", t.validate());
@@ -403,5 +417,22 @@ mod tests {
         assert_eq!(original.peer, again.peer);
         assert_eq!(original.routing.apps.len(), again.routing.apps.len());
         assert_eq!(original.routing.bypass_ips, again.routing.bypass_ips);
+        assert_eq!(original.routing.domains, again.routing.domains);
+
+        // Without app rules, it's a plain WireGuard config.
+        let plain = to_conf(&original, false);
+        assert!(plain.contains("DNS = 1.1.1.1\n"), "{plain}");
+    }
+
+    #[test]
+    fn skips_dns_entries_that_are_neither_ips_nor_domains() {
+        let private = keys::generate_private_key();
+        let public = keys::public_key(&private).unwrap();
+        let text = format!(
+            "[Interface]\nPrivateKey={private}\nAddress=10.0.0.2\nDNS=10.0.0.1, *.Corp.Example, not a domain\n[Peer]\nPublicKey={public}\nEndpoint=vpn.example.com:51820\nAllowedIPs=10.0.0.0/8\n"
+        );
+        let imported = parse(&text, "corp").unwrap();
+        assert_eq!(imported.tunnel.routing.domains, ["corp.example"]);
+        assert!(imported.warnings.iter().any(|w| w.contains("not a domain")), "{:?}", imported.warnings);
     }
 }
