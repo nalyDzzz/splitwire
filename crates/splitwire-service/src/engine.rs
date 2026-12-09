@@ -10,12 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
-use splitwire_core::consts::TUN_INTERFACE_NAME;
+use ipnet::IpNet;
+use splitwire_core::consts::{TUN_ADDRESS_V4, TUN_ADDRESS_V6, TUN_INTERFACE_NAME};
 use splitwire_core::ipc::{
     Blocking, ConnectOptions, ConnectionState, Connection, EngineStatus, Health, LogEntry, LogLevel, LogSource,
     Reconnect, Route, RouteTraffic, Traffic,
 };
-use splitwire_core::model::{AppMode, Tunnel};
+use splitwire_core::model::{normalize_domain, AppMode, Tunnel};
 use splitwire_core::now_ms;
 use splitwire_core::singbox::{self, EngineMode, EngineOptions, TUNNEL_TAG};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -35,6 +36,10 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Lookup timeout when an earlier address can stand in, so a DNS outage
 /// barely delays a reconnect.
 const RELOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Most addresses one Direct destination hostname can leave out of the
+/// adapter's routes, so a name with many, or a hostile resolver, can't
+/// flood them.
+const HOST_ADDRESS_LIMIT: usize = 16;
 
 /// Fetched through the tunnel to prove traffic gets through. Returns an
 /// empty 204, the same check browsers use for captive portals.
@@ -45,7 +50,8 @@ const HEALTH_RETRY: Duration = Duration::from_secs(5);
 /// Consecutive failures before reporting the tunnel as failing.
 const HEALTH_FAILURES: u32 = 2;
 
-/// How a dropped tunnel is brought back.
+/// How a dropped tunnel is brought back, and how often Direct destination
+/// hostnames are refreshed.
 #[derive(Debug, Clone)]
 struct RetryPolicy {
     /// Waits between attempts. The first restart after a drop is immediate;
@@ -58,6 +64,12 @@ struct RetryPolicy {
     /// engine, so apps outside the tunnel keep working. Shorter waits keep
     /// everything blocked rather than start an engine just to stop it.
     blocked_engine_after: Duration,
+    /// How often Direct destination hostnames are looked up again while
+    /// connected. A new address means restarting the engine.
+    host_recheck: Duration,
+    /// Least time between those restarts. A name whose addresses rotate (a
+    /// big website) would otherwise cut every connection again and again.
+    host_restart_gap: Duration,
 }
 
 impl Default for RetryPolicy {
@@ -66,6 +78,8 @@ impl Default for RetryPolicy {
             delays: [1, 2, 5, 10, 20, 30].map(Duration::from_secs).to_vec(),
             stable_uptime: Duration::from_secs(60),
             blocked_engine_after: Duration::from_secs(5),
+            host_recheck: Duration::from_secs(120),
+            host_restart_gap: Duration::from_secs(600),
         }
     }
 }
@@ -131,9 +145,9 @@ struct Session {
 }
 
 impl Session {
-    fn spawn(core: Arc<Core>, tunnel: Tunnel, probe: bool, peer: PeerAddress, running: Running, host_ipv6: bool) -> Self {
+    fn spawn(core: Arc<Core>, tunnel: Tunnel, probe: bool, lookups: Lookups, running: Running, host_ipv6: bool) -> Self {
         let (cancel, cancelled) = watch::channel(false);
-        let task = tokio::spawn(supervise(core, tunnel, probe, peer, running, host_ipv6, cancelled));
+        let task = tokio::spawn(supervise(core, tunnel, probe, lookups, running, host_ipv6, cancelled));
         Self { cancel, task }
     }
 
@@ -220,16 +234,22 @@ impl Engine {
 
         let probe = options.health_check && probes_internet(&tunnel);
         let host_ipv6 = host_has_ipv6();
-        let mut peer = PeerAddress::new(&tunnel)?;
-        let started = match peer.resolve(true, &core.logs).await {
-            Ok(address) => core.start(&tunnel, EngineMode::Tunnel, Some(address), host_ipv6, probe).await,
+        let mut lookups = Lookups { peer: PeerAddress::new(&tunnel)?, hosts: BypassHosts::new(&tunnel) };
+        let (peer, ()) = tokio::join!(lookups.peer.resolve(true, &core.logs), lookups.hosts.lookup(core));
+        for (host, addresses) in lookups.hosts.apply() {
+            core.logs.info(format!("Direct destination {host}: {}", list(&addresses)));
+        }
+        let started = match peer {
+            Ok(address) => {
+                core.start(&tunnel, EngineMode::Tunnel, Some(address), host_ipv6, probe, lookups.hosts.applied()).await
+            }
             Err(message) => Err(anyhow!(message)),
         };
         match started {
             Ok(running) => {
                 core.set_connected(probe, Some(now_ms()));
                 core.logs.info(format!("Connected \"{}\"", tunnel.name));
-                *control = Some(Session::spawn(self.core.clone(), tunnel, probe, peer, running, host_ipv6));
+                *control = Some(Session::spawn(self.core.clone(), tunnel, probe, lookups, running, host_ipv6));
                 Ok(())
             }
             Err(error) => {
@@ -267,11 +287,13 @@ impl Engine {
 /// Keeps a tunnel up until the session is cancelled. When the engine stops on
 /// its own, starts it again: at once, then backing off. With the kill switch
 /// on, blocks the traffic that would have used the tunnel in the meantime.
+/// When a Direct destination hostname gets a new address, restarts the engine
+/// so it can leave that address out of the adapter's routes.
 async fn supervise(
     core: Arc<Core>,
     tunnel: Tunnel,
     probe: bool,
-    mut peer: PeerAddress,
+    mut lookups: Lookups,
     mut running: Running,
     // Whether this machine has IPv6 outside the tunnel. Only re-checked
     // while nothing runs or blocks: the block would hide IPv6 from the
@@ -284,29 +306,55 @@ async fn supervise(
     // Whether `running` came from a reconnect. The first drop of a session is
     // always restarted at once; drops soon after a reconnect back off.
     let mut reconnected = false;
+    // When the engine last restarted for new host addresses.
+    let mut host_restart: Option<Instant> = None;
     loop {
-        // Up: wait for the engine to stop on its own, or for the session to end.
+        // Up: wait for the engine to stop on its own, for a Direct destination
+        // hostname to get a new address, or for the session to end.
         let mut exited = running.exited.clone();
-        tokio::select! {
-            _ = flagged(&mut exited) => {}
-            _ = flagged(&mut cancel) => {
-                core.stop(running).await;
-                return;
+        let new_addresses = loop {
+            let recheck_in = match host_restart {
+                Some(at) => core.retry.host_recheck.max(core.retry.host_restart_gap.saturating_sub(at.elapsed())),
+                None => core.retry.host_recheck,
+            };
+            tokio::select! {
+                _ = flagged(&mut exited) => break None,
+                _ = flagged(&mut cancel) => {
+                    core.stop(running).await;
+                    return;
+                }
+                () = lookups.hosts.recheck(&core, recheck_in) => {
+                    if lookups.hosts.changed() {
+                        break Some(lookups.hosts.apply());
+                    }
+                }
             }
-        }
+        };
 
         // Block first, explain after: until an engine is back, every
         // connection an app makes would go out directly.
         let mut hold = if kill_switch { core.block_all() } else { None };
-        let mut last_error = core.exit_reason(&running);
-        let stable = running.started.elapsed() >= core.retry.stable_uptime;
-        failures = if stable || !reconnected { 0 } else { failures + 1 };
-        core.stop(running).await;
-        core.logs.error(format!("Tunnel dropped: {last_error}"));
-        if hold.is_some() {
-            core.logs.warn("Kill switch: blocking all traffic until the engine is back");
-        } else if !kill_switch {
-            core.logs.warn("Apps that use the tunnel are on your normal connection until it's back");
+        let mut last_error;
+        if let Some(new) = new_addresses {
+            for (host, addresses) in new {
+                core.logs.info(format!("Direct destination {host} has a new address: {}", list(&addresses)));
+            }
+            core.logs.info("Restarting the engine so traffic to it skips the adapter");
+            last_error = "Applying new addresses for Direct destinations".to_string();
+            failures = 0;
+            host_restart = Some(Instant::now());
+            core.stop(running).await;
+        } else {
+            last_error = core.exit_reason(&running);
+            let stable = running.started.elapsed() >= core.retry.stable_uptime;
+            failures = if stable || !reconnected { 0 } else { failures + 1 };
+            core.stop(running).await;
+            core.logs.error(format!("Tunnel dropped: {last_error}"));
+            if hold.is_some() {
+                core.logs.warn("Kill switch: blocking all traffic until the engine is back");
+            } else if !kill_switch {
+                core.logs.warn("Apps that use the tunnel are on your normal connection until it's back");
+            }
         }
 
         // The kill switch's engine, while waiting between attempts.
@@ -315,7 +363,7 @@ async fn supervise(
             let delay = core.retry.delay(failures);
             if !delay.is_zero() {
                 if kill_switch && fallback.is_none() && delay >= core.retry.blocked_engine_after {
-                    match core.start(&tunnel, EngineMode::Blocked, None, host_ipv6, false).await {
+                    match core.start(&tunnel, EngineMode::Blocked, None, host_ipv6, false, lookups.hosts.applied()).await {
                         Ok(engine) => {
                             fallback = Some(engine);
                             if hold.take().is_some() {
@@ -377,8 +425,8 @@ async fn supervise(
                 host_ipv6 = host_has_ipv6();
             }
             let attempt = async {
-                let address = peer.resolve(lookup, &core.logs).await.map_err(|message| anyhow!(message))?;
-                core.start(&tunnel, EngineMode::Tunnel, Some(address), host_ipv6, probe).await
+                let address = lookups.peer.resolve(lookup, &core.logs).await.map_err(|message| anyhow!(message))?;
+                core.start(&tunnel, EngineMode::Tunnel, Some(address), host_ipv6, probe, lookups.hosts.applied()).await
             };
             tokio::select! {
                 result = attempt => match result {
@@ -418,6 +466,10 @@ fn blocking(hold: &Option<Box<dyn Send>>, fallback: &Option<Running>) -> Blockin
     }
 }
 
+fn list(addresses: &[IpAddr]) -> String {
+    addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+}
+
 fn describe(delay: Duration) -> String {
     match delay.as_secs() {
         0 => format!("{} ms", delay.as_millis()),
@@ -437,6 +489,7 @@ impl Core {
         peer_address: Option<IpAddr>,
         host_ipv6: bool,
         probe: bool,
+        bypass_addresses: &[IpAddr],
     ) -> anyhow::Result<Running> {
         #[cfg(test)]
         self.test.before_start(mode)?;
@@ -454,6 +507,7 @@ impl Core {
             log_level: "info".into(),
             host_ipv6,
             peer_address,
+            bypass_addresses: bypass_addresses.to_vec(),
         };
         #[allow(unused_mut)]
         let mut config = singbox::build_config(tunnel, &options).map_err(|e| anyhow!(e))?;
@@ -494,7 +548,7 @@ impl Core {
             job.assign(handle)?;
         }
         #[cfg(test)]
-        self.test.pids.lock().unwrap().push(pid);
+        self.test.starts.lock().unwrap().push((pid, bypass_addresses.to_vec()));
 
         let mut stdin = child.stdin.take().context("engine stdin unavailable")?;
         stdin.write_all(config.to_string().as_bytes()).await?;
@@ -678,6 +732,166 @@ impl Core {
 
     fn set_status(&self, update: impl FnOnce(&mut EngineStatus)) {
         update(&mut self.shared.status.lock().unwrap());
+    }
+
+    /// Every address `host` resolves to, sorted.
+    async fn lookup_host(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+        #[cfg(test)]
+        if let Some(answer) = self.test.lookups.lock().unwrap().get(host) {
+            return answer.clone().ok_or_else(|| "simulated lookup failure".into());
+        }
+        match tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((host, 0))).await {
+            Ok(Ok(addresses)) => {
+                let mut addresses: Vec<IpAddr> = addresses.map(|a| a.ip()).collect();
+                addresses.sort();
+                addresses.dedup();
+                if addresses.is_empty() {
+                    Err("no addresses found".into())
+                } else {
+                    Ok(addresses)
+                }
+            }
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("timed out".into()),
+        }
+    }
+}
+
+/// What the service looks up itself for a tunnel, and remembers.
+struct Lookups {
+    peer: PeerAddress,
+    hosts: BypassHosts,
+}
+
+/// The hostnames under Direct destinations. Their addresses have to be left
+/// out of the adapter's routes before any app connects, so the service looks
+/// them up itself, then again every few minutes in case they change (dynamic
+/// DNS).
+struct BypassHosts {
+    /// Each host with the addresses it last resolved to. A failed lookup
+    /// keeps the previous ones.
+    hosts: Vec<(String, Vec<IpAddr>)>,
+    /// The addresses the running engine leaves out of the adapter's routes.
+    applied: Vec<IpAddr>,
+    /// Never left out, whatever a lookup says: the tunnel's own network and
+    /// DNS servers, which only it can reach, and the adapter's addresses.
+    reserved: Vec<IpNet>,
+    /// Hosts whose last lookup failed, so a lasting failure is logged once.
+    failing: Vec<String>,
+    /// Answers already reported as ignored, so each is logged once.
+    ignored: Vec<IpAddr>,
+}
+
+impl BypassHosts {
+    fn new(tunnel: &Tunnel) -> Self {
+        let mut hosts: Vec<String> = tunnel.routing.bypass_hosts.iter().map(|h| normalize_domain(h)).collect();
+        hosts.sort();
+        hosts.dedup();
+        let mut reserved: Vec<IpNet> = tunnel.interface.addresses.iter().map(IpNet::trunc).collect();
+        reserved.extend(tunnel.interface.dns.iter().map(|ip| IpNet::from(*ip)));
+        reserved.extend([TUN_ADDRESS_V4, TUN_ADDRESS_V6].iter().filter_map(|a| a.parse::<IpNet>().ok()).map(|n| n.trunc()));
+        Self {
+            hosts: hosts.into_iter().map(|h| (h, Vec::new())).collect(),
+            applied: Vec::new(),
+            reserved,
+            failing: Vec::new(),
+            ignored: Vec::new(),
+        }
+    }
+
+    fn applied(&self) -> &[IpAddr] {
+        &self.applied
+    }
+
+    /// Looks every host up at once, and keeps what each one resolves to.
+    async fn lookup(&mut self, core: &Arc<Core>) {
+        let mut lookups = tokio::task::JoinSet::new();
+        for (index, (host, _)) in self.hosts.iter().enumerate() {
+            let (core, host) = (core.clone(), host.clone());
+            lookups.spawn(async move { (index, core.lookup_host(&host).await) });
+        }
+        while let Some(joined) = lookups.join_next().await {
+            let Ok((index, result)) = joined else { continue };
+            let host = self.hosts[index].0.clone();
+            match result {
+                Ok(addresses) => {
+                    self.failing.retain(|h| *h != host);
+                    let usable = self.usable(&host, addresses, &core.logs);
+                    self.hosts[index].1 = usable;
+                }
+                Err(error) => {
+                    if !self.failing.contains(&host) {
+                        core.logs.warn(format!("Couldn't look up Direct destination {host}: {error}"));
+                        self.failing.push(host);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drops answers that must not, or can't usefully, go direct, and caps
+    /// how many one host contributes.
+    fn usable(&mut self, host: &str, addresses: Vec<IpAddr>, logs: &LogBuffer) -> Vec<IpAddr> {
+        let mut usable = Vec::new();
+        for ip in addresses {
+            let reason = if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+                Some("not a destination")
+            } else if self.reserved.iter().any(|net| net.contains(&ip)) {
+                Some("only reachable through the tunnel")
+            } else if usable.len() == HOST_ADDRESS_LIMIT {
+                Some("over the limit of addresses for one name")
+            } else {
+                None
+            };
+            match reason {
+                None => usable.push(ip),
+                Some(reason) if !self.ignored.contains(&ip) => {
+                    logs.warn(format!("Ignoring {ip} for Direct destination {host}: {reason}"));
+                    self.ignored.push(ip);
+                }
+                Some(_) => {}
+            }
+        }
+        usable
+    }
+
+    /// Waits `wait`, then looks every host up. Never returns without hosts.
+    async fn recheck(&mut self, core: &Arc<Core>, wait: Duration) {
+        if self.hosts.is_empty() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(wait).await;
+        self.lookup(core).await;
+    }
+
+    /// Every address the hosts resolve to now.
+    fn current(&self) -> Vec<IpAddr> {
+        let mut all: Vec<IpAddr> = self.hosts.iter().flat_map(|(_, addresses)| addresses.iter().copied()).collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Whether a host resolves to an address the running engine doesn't
+    /// leave out yet. Addresses it no longer has don't count: leaving one too
+    /// many out is harmless, and not worth cutting every connection for.
+    fn changed(&self) -> bool {
+        self.current().iter().any(|ip| !self.applied.contains(ip))
+    }
+
+    /// Makes the current addresses the ones engines leave out from now on.
+    /// Returns, by host, those that weren't before.
+    fn apply(&mut self) -> Vec<(String, Vec<IpAddr>)> {
+        let new = self
+            .hosts
+            .iter()
+            .map(|(host, addresses)| {
+                (host.clone(), addresses.iter().filter(|ip| !self.applied.contains(ip)).copied().collect::<Vec<_>>())
+            })
+            .filter(|(_, fresh)| !fresh.is_empty())
+            .collect();
+        self.applied = self.current();
+        new
     }
 }
 
@@ -1017,8 +1231,10 @@ struct TestHooks {
     inbound: Option<serde_json::Value>,
     /// Tunnel-mode starts that should fail before launching anything.
     fail_tunnel_starts: Mutex<u32>,
-    /// Every engine started, in order.
-    pids: Mutex<Vec<u32>>,
+    /// Every engine started, in order, with the host addresses it left out.
+    starts: Mutex<Vec<(u32, Vec<IpAddr>)>>,
+    /// Answers for hostname lookups, instead of DNS. `None` fails the lookup.
+    lookups: Mutex<HashMap<String, Option<Vec<IpAddr>>>>,
 }
 
 #[cfg(test)]
@@ -1042,6 +1258,8 @@ impl Engine {
             delays: vec![Duration::from_millis(200), Duration::from_millis(1500)],
             stable_uptime: Duration::from_secs(60),
             blocked_engine_after: Duration::from_secs(1),
+            host_recheck: Duration::from_millis(200),
+            host_restart_gap: Duration::from_secs(5),
         };
         let mut engine = Self::with_parts(sing_box, firewall, retry);
         Arc::get_mut(&mut engine.core).expect("not shared yet").test.inbound = Some(inbound);
@@ -1053,7 +1271,16 @@ impl Engine {
     }
 
     pub(crate) fn last_engine_pid(&self) -> Option<u32> {
-        self.core.test.pids.lock().unwrap().last().copied()
+        self.core.test.starts.lock().unwrap().last().map(|(pid, _)| *pid)
+    }
+
+    /// The host addresses the last engine started left out.
+    pub(crate) fn last_engine_bypass(&self) -> Vec<IpAddr> {
+        self.core.test.starts.lock().unwrap().last().map(|(_, bypass)| bypass.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn answer_lookups(&self, host: &str, answer: Option<Vec<IpAddr>>) {
+        self.core.test.lookups.lock().unwrap().insert(host.into(), answer);
     }
 }
 
@@ -1081,6 +1308,43 @@ mod tests {
             download: down,
             started_at: None,
         }
+    }
+
+    #[test]
+    fn host_answers_skip_tunnel_only_addresses_are_capped_and_replace_old_ones() {
+        let tunnel: Tunnel = serde_json::from_value(serde_json::json!({
+            "id": "t",
+            "name": "t",
+            "interface": { "privateKey": "unused", "addresses": ["10.8.0.2/24"], "dns": ["10.8.0.1", "9.9.9.9"] },
+            "peer": { "publicKey": "unused", "endpoint": "vpn.example.com:51820", "allowedIps": ["0.0.0.0/0"] },
+            "routing": { "bypassHosts": ["Home.Example.net", "home.example.net."] },
+        }))
+        .unwrap();
+        let mut hosts = BypassHosts::new(&tunnel);
+        assert_eq!(hosts.hosts.len(), 1);
+        let logs = LogBuffer::new();
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+
+        // Loopback, the tunnel's network and DNS servers, and the adapter's
+        // own addresses never go direct.
+        let answers = ["0.0.0.0", "127.0.0.1", "224.0.0.1", "10.8.0.9", "9.9.9.9", "198.18.0.2", "::1", "203.0.113.7"];
+        let usable = hosts.usable("home.example.net", answers.iter().map(|a| ip(a)).collect(), &logs);
+        assert_eq!(usable, [ip("203.0.113.7")]);
+
+        let many: Vec<IpAddr> = (1..=40).map(|n| IpAddr::V4(Ipv4Addr::new(198, 51, 100, n))).collect();
+        assert_eq!(hosts.usable("home.example.net", many, &logs).len(), HOST_ADDRESS_LIMIT);
+
+        // A new address replaces the old one; losing one alone changes nothing.
+        hosts.hosts[0].1 = vec![ip("203.0.113.7")];
+        assert!(hosts.changed());
+        assert_eq!(hosts.apply(), [("home.example.net".to_string(), vec![ip("203.0.113.7")])]);
+        assert!(!hosts.changed());
+        hosts.hosts[0].1 = vec![ip("203.0.113.8")];
+        assert!(hosts.changed());
+        hosts.apply();
+        assert_eq!(hosts.applied(), [ip("203.0.113.8")]);
+        hosts.hosts[0].1 = Vec::new();
+        assert!(!hosts.changed());
     }
 
     #[test]

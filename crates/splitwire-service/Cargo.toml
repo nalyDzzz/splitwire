@@ -15,6 +15,7 @@ splitwire-core.workspace = true
 
 anyhow.workspace = true
 getrandom.workspace = true
+ipnet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

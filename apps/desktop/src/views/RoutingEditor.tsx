@@ -6,7 +6,17 @@ import { useState, type ReactNode } from "react";
 import { AppIcon } from "@/components/AppIcon";
 import { Button, Segmented, Switch } from "@/components/ui";
 import { plural } from "@/lib/format";
-import { KIND_LABEL, conflictKeys, isCidr, parseDomain, ruleIconPath, ruleKey, ruleLabel, toCidr } from "@/lib/rules";
+import {
+  KIND_LABEL,
+  conflictKeys,
+  isCidr,
+  parseDomain,
+  parseHost,
+  ruleIconPath,
+  ruleKey,
+  ruleLabel,
+  toCidr,
+} from "@/lib/rules";
 import type { AppMode, AppRule, Routing, Tunnel } from "@/lib/types";
 import { useStore } from "@/store";
 
@@ -40,6 +50,7 @@ export function RoutingEditor({ tunnel }: { tunnel: Tunnel }) {
   const fieldError = (list: ListName, index: number) =>
     errors?.find((e) => e.field === `routing.${list}.${index}`)?.message ?? null;
   const domainError = errors?.find((e) => e.field.startsWith("routing.domains."));
+  const hostError = errors?.find((e) => e.field.startsWith("routing.bypassHosts."));
 
   const dnsServer = tunnel.interface.dns[0];
   const allLookupsInTunnel = routing.dnsMode === "tunnel" && !!dnsServer;
@@ -160,9 +171,32 @@ export function RoutingEditor({ tunnel }: { tunnel: Tunnel }) {
       <Section
         tone="track"
         title="Direct destinations"
-        description="Traffic to these addresses goes straight out your normal connection, whichever app sends it. Add servers here for apps that only work with a fully direct connection, like remote desktop tools. Your local network already stays direct."
+        description="Traffic to these addresses and hostnames goes straight out your normal connection, whichever app sends it. Add servers here for apps that only work with a fully direct connection, like remote desktop tools. Your local network already stays direct."
       >
-        <CidrInput values={routing.bypassIps} onChange={(bypassIps) => update((r) => ({ ...r, bypassIps }))} />
+        <ChipInput
+          values={[...routing.bypassIps, ...routing.bypassHosts]}
+          onChange={(values) =>
+            update((r) => ({
+              ...r,
+              bypassIps: values.filter(isCidr),
+              bypassHosts: values.filter((v) => !isCidr(v)),
+            }))
+          }
+          parse={(item) => {
+            if (isCidr(item)) return { value: toCidr(item) };
+            const parsed = parseHost(item);
+            return "host" in parsed ? { value: parsed.host } : parsed;
+          }}
+          placeholder="Add an address, range or hostname, like home.example.com"
+          error={hostError ? `${routing.bypassHosts[Number(hostError.field.split(".")[2])] ?? ""}: ${hostError.message}` : null}
+        />
+        {routing.bypassHosts.length > 0 && (
+          <p className="text-xs text-ink-3">
+            Hostnames are looked up when you connect and again every couple of minutes, so a server on dynamic DNS
+            keeps working. A new address restarts the engine, which cuts open connections for a moment, at most once
+            every 10 minutes. Use names whose addresses rarely change, not big websites.
+          </p>
+        )}
       </Section>
 
       <Section
@@ -405,29 +439,6 @@ function TileAction({ label, onClick, children }: { label: string; onClick: () =
   );
 }
 
-/** CIDR chips with inline validation. */
-export function CidrInput({
-  values,
-  onChange,
-  placeholder = "Add an address or range, like 10.0.0.0/8",
-  invalid,
-}: {
-  values: string[];
-  onChange: (values: string[]) => void;
-  placeholder?: string;
-  invalid?: boolean;
-}) {
-  return (
-    <ChipInput
-      values={values}
-      onChange={onChange}
-      placeholder={placeholder}
-      invalid={invalid}
-      parse={(item) => (isCidr(item) ? { value: toCidr(item) } : { error: `“${item}” isn't an IP address or CIDR range` })}
-    />
-  );
-}
-
 /**
  * Chips typed or pasted as a list. `parse` turns each item into the value to
  * keep, or explains what's wrong with it. `error` is shown when the input has
@@ -438,14 +449,12 @@ function ChipInput({
   onChange,
   parse,
   placeholder,
-  invalid,
   error: savedError,
 }: {
   values: string[];
   onChange: (values: string[]) => void;
   parse: (item: string) => { value: string } | { error: string };
   placeholder: string;
-  invalid?: boolean;
   error?: string | null;
 }) {
   const [draft, setDraft] = useState("");
@@ -473,7 +482,7 @@ function ChipInput({
       <div
         className={clsx(
           "flex min-h-10 flex-wrap items-center gap-1.5 rounded-xl border bg-sunk px-2 py-1.5 transition-colors focus-within:border-lamp/60",
-          error || invalid ? "border-signal/60" : "border-rule",
+          error ? "border-signal/60" : "border-rule",
         )}
       >
         {values.map((value) => (

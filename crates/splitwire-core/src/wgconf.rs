@@ -219,6 +219,7 @@ pub fn parse(text: &str, name: &str) -> Result<ImportedTunnel, ParseError> {
             apps: draft.allowed_apps,
             bypass_apps: draft.disallowed_apps,
             bypass_ips: draft.disallowed_ips,
+            bypass_hosts: Vec::new(),
             domains: draft.search_domains,
             dns_mode,
             kill_switch: false,

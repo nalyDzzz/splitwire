@@ -36,7 +36,7 @@ export interface Peer {
  * A connection is tunneled when it's in scope (its app is every app or one of
  * `apps`, or its destination is one of `domains`), its app isn't in
  * `bypassApps`, its destination is inside the peer's allowed IPs, and its
- * destination isn't in `bypassIps`. Bypass rules win.
+ * destination isn't in `bypassIps` or `bypassHosts`. Bypass rules win.
  */
 export interface Routing {
   appMode: AppMode;
@@ -46,6 +46,12 @@ export interface Routing {
   bypassApps: AppRule[];
   /** CIDR strings that never use the tunnel. */
   bypassIps: string[];
+  /**
+   * Hostnames whose addresses never use the tunnel. The service looks them up
+   * when it connects and every few minutes while connected. Lowercase, like
+   * "home.example.com".
+   */
+  bypassHosts: string[];
   /**
    * Domains, and their subdomains, that use the tunnel whichever app connects
    * to them. Their lookups go to the tunnel's DNS server, if it has one, even
