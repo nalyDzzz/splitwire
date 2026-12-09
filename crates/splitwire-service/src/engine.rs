@@ -15,7 +15,7 @@ use splitwire_core::ipc::{
     Blocking, ConnectOptions, ConnectionState, Connection, EngineStatus, Health, LogEntry, LogLevel, LogSource,
     Reconnect, Route, RouteTraffic, Traffic,
 };
-use splitwire_core::model::Tunnel;
+use splitwire_core::model::{AppMode, Tunnel};
 use splitwire_core::now_ms;
 use splitwire_core::singbox::{self, EngineMode, EngineOptions, TUNNEL_TAG};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -538,16 +538,23 @@ impl Core {
         match outcome {
             Ok(Ok(())) => {
                 running.started = Instant::now();
-                if mode == EngineMode::Tunnel {
-                    // Names Windows looked up before the engine was up never
-                    // went through it, so the engine can't tell which domain
-                    // their addresses belong to, and lookups meant for the
-                    // tunnel's DNS were answered by the normal network.
-                    // Make apps look them up again.
-                    #[cfg(windows)]
-                    if !crate::win::flush_dns_cache() {
-                        self.logs.warn("Couldn't clear the Windows DNS cache; names looked up before connecting may not route as set up until they expire");
+                // Names Windows looked up before this engine was up never
+                // went through it, so it can't tell which domain their
+                // addresses belong to, and lookups meant for the tunnel's DNS
+                // were answered elsewhere. Make apps look them up again. The
+                // kill switch's engine needs this to block tunnel domains,
+                // and the caller holds the firewall block until it returns,
+                // so nothing connects with a stale address in between. It
+                // skips it otherwise: it may refuse every lookup, and cached
+                // names keep Always direct apps working.
+                #[cfg(windows)]
+                {
+                    let blocks_domains = tunnel.routing.app_mode == AppMode::Selected && !tunnel.routing.domains.is_empty();
+                    if (mode == EngineMode::Tunnel || blocks_domains) && !crate::win::flush_dns_cache() {
+                        self.logs.warn("Couldn't clear the Windows DNS cache; names looked up earlier may not route as set up until they expire");
                     }
+                }
+                if mode == EngineMode::Tunnel {
                     let api = ClashApi::new(api_listen, &api_secret);
                     running.tasks.push(tokio::spawn(poll_stats(api, self.shared.clone(), running.exited.clone(), generation)));
                     if probe {

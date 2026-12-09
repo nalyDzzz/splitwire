@@ -272,12 +272,12 @@ pub fn to_conf(tunnel: &Tunnel, include_app_rules: bool) -> String {
     let _ = writeln!(out, "[Interface]");
     let _ = writeln!(out, "PrivateKey = {}", i.private_key);
     let _ = writeln!(out, "Address = {}", join(i.addresses.iter().map(ToString::to_string).collect()));
-    if !i.dns.is_empty() {
-        let mut dns: Vec<String> = i.dns.iter().map(ToString::to_string).collect();
-        // Other clients read these as search domains, which is how they came in.
-        if include_app_rules {
-            dns.extend(tunnel.routing.domains.iter().cloned());
-        }
+    let mut dns: Vec<String> = i.dns.iter().map(ToString::to_string).collect();
+    // Other clients read these as search domains, which is how they came in.
+    if include_app_rules {
+        dns.extend(tunnel.routing.domains.iter().cloned());
+    }
+    if !dns.is_empty() {
         let _ = writeln!(out, "DNS = {}", join(dns));
     }
     if let Some(mtu) = i.mtu {
@@ -422,6 +422,16 @@ mod tests {
         // Without app rules, it's a plain WireGuard config.
         let plain = to_conf(&original, false);
         assert!(plain.contains("DNS = 1.1.1.1\n"), "{plain}");
+
+        // Domains survive without a DNS server to go with them.
+        let mut no_server = original.clone();
+        no_server.interface.dns.clear();
+        let conf = to_conf(&no_server, true);
+        assert!(conf.contains("DNS = corp.example\n"), "{conf}");
+        let again = parse(&conf, "wg").unwrap().tunnel;
+        assert!(again.interface.dns.is_empty());
+        assert_eq!(again.routing.domains, ["corp.example"]);
+        assert!(!to_conf(&no_server, false).contains("DNS"));
     }
 
     #[test]
