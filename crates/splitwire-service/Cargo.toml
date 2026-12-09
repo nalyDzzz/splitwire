@@ -27,7 +27,7 @@ ureq = { version = "3", default-features = false, features = ["json"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Security",
