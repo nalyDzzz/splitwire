@@ -28,6 +28,7 @@ URL switches:
 - `?update` offers a newer release; `?update=fail` makes installing it fail.
 - `?drop` drops the tunnel a few seconds after it connects, so you can see reconnecting. `home` has the kill switch on; `work` doesn't. `splitwireMock.drop()` in the console drops it on demand.
 - Connecting to `lab` always fails, so you can see the error state.
+- `work` has `corp.example.com` as a tunnel domain, so Postman and Remote Desktop use the tunnel without being selected. `lab` has a tunnel domain but no DNS server.
 
 ### Running the real thing
 

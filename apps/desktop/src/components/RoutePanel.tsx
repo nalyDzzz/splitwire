@@ -12,7 +12,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, 
 
 import { formatClock, formatDuration, plural, rateParts } from "@/lib/format";
 import { ruleIconPath, ruleLabel } from "@/lib/rules";
-import type { Blocking, Connection, EngineStatus, ServiceStatus, Tunnel } from "@/lib/types";
+import type { Blocking, Connection, EngineStatus, Routing, ServiceStatus, Tunnel } from "@/lib/types";
 import { useStore, type TrafficSample } from "@/store";
 
 import { AppIcon } from "./AppIcon";
@@ -232,7 +232,7 @@ export function RoutePanel({
                 : "Down · blocked"
               : tunnel.routing.appMode === "all"
               ? "Every app, except bypassed ones"
-              : plural(tunnel.routing.apps.length, "app rule")
+              : selectedScope(tunnel.routing) || "No app rules"
         }
       />
       <Terminal
@@ -262,7 +262,9 @@ export function RoutePanel({
                 ? "All apps"
                 : live
                   ? "Waiting for traffic"
-                  : "No apps selected"
+                  : tunnel.routing.domains.length
+                    ? "Tunnel domains only"
+                    : "No apps selected"
             }
           />
           <Riders riders={riders.direct} slots={directSlots} x={xJ + 34} y={Y_DIRECT} ghost={!live} />
@@ -483,8 +485,8 @@ function StateBlock({
       ? tunnel.routing.bypassApps.length
         ? `Every app except ${plural(tunnel.routing.bypassApps.length, "bypassed app")} will use this tunnel.`
         : "Every app will use this tunnel."
-      : tunnel.routing.apps.length
-        ? `${plural(tunnel.routing.apps.length, "app rule")} will send traffic through this tunnel.`
+      : selectedScope(tunnel.routing)
+        ? `${selectedScope(tunnel.routing)} will send traffic through this tunnel.`
         : "No apps are selected yet, so nothing will use this tunnel.";
 
   switch (state) {
@@ -578,14 +580,18 @@ function StateBlock({
       tone = "lamp";
       const retryAt = engine?.reconnect?.retryAt ?? null;
       const blocking = engine?.blocking ?? "off";
-      const scopeApps = tunnel.routing.appMode === "all" ? "Apps" : "This tunnel's apps";
+      const withDomains = tunnel.routing.appMode === "selected" && tunnel.routing.domains.length > 0;
+      const scopeApps =
+        tunnel.routing.appMode === "all" ? "Apps" : withDomains ? "This tunnel's apps and domains" : "This tunnel's apps";
       const held =
         blocking === "all"
           ? "Blocking all traffic until the engine is back."
           : blocking === "apps"
             ? tunnel.routing.appMode === "all"
               ? "Blocking every app except Always direct ones until it's back."
-              : "Blocking this tunnel's apps until it's back. Other apps work."
+              : withDomains
+                ? "Blocking this tunnel's apps and domains until it's back. Other traffic works."
+                : "Blocking this tunnel's apps until it's back. Other apps work."
             : killSwitch
               ? "The kill switch couldn't block traffic. Check the logs."
               : `${scopeApps} use your normal connection until it's back.`;
@@ -692,4 +698,12 @@ function useNow(ticking: boolean): number {
     return () => clearInterval(t);
   }, [ticking]);
   return now;
+}
+
+/** "13 app rules and 2 domains", or "" when "Only selected apps" has nothing selected. */
+function selectedScope(routing: Routing): string {
+  const parts = [];
+  if (routing.apps.length) parts.push(plural(routing.apps.length, "app rule"));
+  if (routing.domains.length) parts.push(plural(routing.domains.length, "domain"));
+  return parts.join(" and ");
 }

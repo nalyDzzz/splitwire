@@ -2,7 +2,7 @@
 //!
 //! How it works: a TUN adapter captures all traffic, a WireGuard endpoint
 //! carries tunneled traffic, and route rules pick between the two by process
-//! path and destination. Everything not matched goes out directly.
+//! path, destination and domain. Everything not matched goes out directly.
 //!
 //! The service generates this itself from a validated [`Tunnel`]; it never
 //! accepts raw engine config from clients, because sing-box runs as SYSTEM.
@@ -13,7 +13,7 @@ use ipnet::IpNet;
 use serde_json::{json, Value};
 
 use crate::consts::{TUN_ADDRESS_V4, TUN_ADDRESS_V6};
-use crate::model::{AppMode, AppRule, DnsMode, Tunnel};
+use crate::model::{normalize_domain, AppMode, AppRule, DnsMode, Tunnel};
 
 /// Outbound tags. The service reads these back from the engine's connection list.
 pub const TUNNEL_TAG: &str = "tunnel";
@@ -55,23 +55,32 @@ pub fn build_config(tunnel: &Tunnel, opts: &EngineOptions) -> Result<Value, Stri
     let routing = &tunnel.routing;
     let endpoints = if blocked { Vec::new() } else { vec![wireguard_endpoint(tunnel, opts.peer_address)?] };
 
+    let domains = domains(tunnel);
     let mut dns_servers = vec![json!({ "type": "local", "tag": DNS_DIRECT_TAG })];
     let mut dns_rules = Vec::new();
     let mut dns_final = DNS_DIRECT_TAG;
-    if routing.dns_mode == DnsMode::Tunnel {
-        if let Some(server) = tunnel.interface.dns.first() {
-            if blocked {
-                // Lookups are meant to go through the tunnel. Refuse them
-                // rather than leak every name to the normal network.
-                dns_rules.push(json!({ "action": "reject" }));
-            } else {
-                dns_servers.push(json!({
-                    "type": "udp",
-                    "tag": DNS_TUNNEL_TAG,
-                    "server": server.to_string(),
-                    "detour": TUNNEL_TAG,
-                }));
+    // The tunnel's DNS answers every lookup, or only those for tunnel domains.
+    let all_lookups = routing.dns_mode == DnsMode::Tunnel;
+    let tunnel_dns = tunnel.interface.dns.first().filter(|_| all_lookups || !domains.is_empty());
+    if let Some(server) = tunnel_dns {
+        let mut rule = if all_lookups { json!({}) } else { json!({ "domain_suffix": domains }) };
+        if blocked {
+            // These lookups are meant to go through the tunnel. Refuse them
+            // rather than leak the names to the normal network.
+            rule["action"] = json!("reject");
+            dns_rules.push(rule);
+        } else {
+            dns_servers.push(json!({
+                "type": "udp",
+                "tag": DNS_TUNNEL_TAG,
+                "server": server.to_string(),
+                "detour": TUNNEL_TAG,
+            }));
+            if all_lookups {
                 dns_final = DNS_TUNNEL_TAG;
+            } else {
+                rule["server"] = json!(DNS_TUNNEL_TAG);
+                dns_rules.push(rule);
             }
         }
     }
@@ -79,8 +88,9 @@ pub fn build_config(tunnel: &Tunnel, opts: &EngineOptions) -> Result<Value, Stri
     let mut dns = json!({
         "servers": dns_servers,
         "final": dns_final,
-        // Remember which domain each answered IP belongs to, so the
-        // connection list can show names instead of bare IPs.
+        // Remember which domain each answered IP belongs to. Route rules
+        // match tunnel domains with it, and the connection list shows
+        // names instead of bare IPs.
         "reverse_mapping": true,
     });
     if !dns_rules.is_empty() {
@@ -134,7 +144,7 @@ pub fn build_config(tunnel: &Tunnel, opts: &EngineOptions) -> Result<Value, Stri
             "auto_detect_interface": true,
             "find_process": true,
             "default_domain_resolver": DNS_DIRECT_TAG,
-            "rules": route_rules(tunnel, opts.host_ipv6, &to_tunnel),
+            "rules": route_rules(tunnel, &domains, opts.host_ipv6, &to_tunnel),
             "final": DIRECT_TAG,
         },
         "experimental": {
@@ -181,16 +191,27 @@ fn wireguard_endpoint(tunnel: &Tunnel, peer_address: Option<IpAddr>) -> Result<V
     Ok(wireguard)
 }
 
+/// The tunnel's domains as rules match them, without duplicates.
+fn domains(tunnel: &Tunnel) -> Vec<String> {
+    let mut domains: Vec<String> = tunnel.routing.domains.iter().map(|d| normalize_domain(d)).collect();
+    domains.sort();
+    domains.dedup();
+    domains
+}
+
 /// `to_tunnel` is merged into the rules that pick tunneled traffic: an
 /// outbound normally, a reject action in [`EngineMode::Blocked`].
-fn route_rules(tunnel: &Tunnel, host_ipv6: bool, to_tunnel: &Value) -> Vec<Value> {
+fn route_rules(tunnel: &Tunnel, domains: &[String], host_ipv6: bool, to_tunnel: &Value) -> Vec<Value> {
     let routing = &tunnel.routing;
     // Refusing straight away (TCP reset / ICMP unreachable) makes apps fall
     // back to IPv4 at once, instead of waiting on a connection that can't work.
     let reject_ipv6 = json!({ "ip_version": 6, "action": "reject" });
     let mut rules = vec![
         // Only client-first protocols, so server-first ones (MySQL, SSH...)
-        // aren't delayed waiting for the sniffer. Used for display only.
+        // aren't delayed waiting for the sniffer. The name it finds (TLS
+        // server name, HTTP host) is shown in the connection list, and
+        // matches tunnel domains more reliably than a DNS answer can: a
+        // shared IP maps back to whichever name was looked up last.
         json!({ "port": [80, 443], "action": "sniff", "sniffer": ["http", "tls", "quic"] }),
     ];
     if !host_ipv6 && !tunnel.has_ipv6_address() {
@@ -207,7 +228,23 @@ fn route_rules(tunnel: &Tunnel, host_ipv6: bool, to_tunnel: &Value) -> Vec<Value
         // address, must not end up in the tunnel.
         rules.push(json!({ "ip_cidr": nets(&routing.bypass_ips), "outbound": DIRECT_TAG }));
     }
-    rules.extend(tunnel_rules(tunnel, to_tunnel));
+    let scopes = match routing.app_mode {
+        // Every app is in scope already, so domains add nothing.
+        AppMode::All => vec![Scope::AllApps],
+        AppMode::Selected => {
+            let mut scopes = Vec::new();
+            if !routing.apps.is_empty() {
+                scopes.push(Scope::Apps(regexes(&routing.apps)));
+            }
+            if !domains.is_empty() {
+                scopes.push(Scope::Domains(domains.to_vec()));
+            }
+            scopes
+        }
+    };
+    for scope in &scopes {
+        rules.extend(tunnel_rules(tunnel, scope, to_tunnel));
+    }
     if !host_ipv6 && tunnel.has_ipv6_address() {
         // Only the tunnel can carry IPv6; anything left would go direct.
         rules.push(reject_ipv6);
@@ -215,18 +252,36 @@ fn route_rules(tunnel: &Tunnel, host_ipv6: bool, to_tunnel: &Value) -> Vec<Value
     rules
 }
 
+/// Which connections a set of tunnel rules picks.
+enum Scope {
+    AllApps,
+    /// Apps whose path matches one of these regexes.
+    Apps(Vec<String>),
+    /// Connections to these domains or their subdomains, from any app.
+    Domains(Vec<String>),
+}
+
 /// Rules that pick in-scope traffic and send it where `to_tunnel` says.
-fn tunnel_rules(tunnel: &Tunnel, to_tunnel: &Value) -> Vec<Value> {
-    let routing = &tunnel.routing;
-    // Which apps are in scope. `None` means every app.
-    let scope = match routing.app_mode {
-        AppMode::All => None,
-        AppMode::Selected if routing.apps.is_empty() => return Vec::new(),
-        AppMode::Selected => Some(regexes(&routing.apps)),
-    };
-    let scoped = |mut rule: Value| {
-        if let Some(scope) = &scope {
-            rule["process_path_regex"] = json!(scope);
+fn tunnel_rules(tunnel: &Tunnel, scope: &Scope, to_tunnel: &Value) -> Vec<Value> {
+    let scoped = |destination: Value, action: &Value| {
+        let mut rule = match scope {
+            Scope::AllApps => destination,
+            Scope::Apps(regexes) => {
+                let mut rule = destination;
+                rule["process_path_regex"] = json!(regexes);
+                rule
+            }
+            // In one rule, sing-box ORs a domain with an IP range. Both
+            // must hold: a domain whose address is outside the allowed IPs
+            // can't go through the tunnel.
+            Scope::Domains(domains) => json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [{ "domain_suffix": domains }, destination],
+            }),
+        };
+        for (key, value) in action.as_object().into_iter().flatten() {
+            rule[key] = value.clone();
         }
         rule
     };
@@ -238,16 +293,12 @@ fn tunnel_rules(tunnel: &Tunnel, to_tunnel: &Value) -> Vec<Value> {
     if tunnel.has_ipv6_address() {
         tunneled.extend(v6);
     } else if !v6.is_empty() {
-        // The tunnel can't carry IPv6, but these apps are meant to be inside it.
-        // Refuse IPv6 so they fall back to IPv4 instead of leaking outside.
-        rules.push(scoped(json!({ "ip_cidr": nets(&v6), "action": "reject" })));
+        // The tunnel can't carry IPv6, but this traffic is meant to be inside
+        // it. Refuse IPv6 so it falls back to IPv4 instead of leaking outside.
+        rules.push(scoped(json!({ "ip_cidr": nets(&v6) }), &json!({ "action": "reject" })));
     }
     if !tunneled.is_empty() {
-        let mut rule = scoped(json!({ "ip_cidr": nets(&tunneled) }));
-        for (key, value) in to_tunnel.as_object().into_iter().flatten() {
-            rule[key] = value.clone();
-        }
-        rules.push(rule);
+        rules.push(scoped(json!({ "ip_cidr": nets(&tunneled) }), to_tunnel));
     }
     rules
 }
@@ -338,6 +389,7 @@ mod tests {
             apps: vec![AppRule::name("node.exe")],
             bypass_apps: vec![AppRule::name("chrome")],
             bypass_ips: vec!["10.0.0.0/8".parse().unwrap()],
+            domains: Vec::new(),
             dns_mode: DnsMode::System,
             kill_switch: false,
         };
@@ -440,6 +492,7 @@ mod tests {
             apps: vec![AppRule::name("qbittorrent")],
             bypass_apps: vec![AppRule::name("chrome")],
             bypass_ips: vec!["10.0.0.0/8".parse().unwrap()],
+            domains: Vec::new(),
             dns_mode: DnsMode::System,
             kill_switch: true,
         };
@@ -481,6 +534,98 @@ mod tests {
         assert!(rules.last().unwrap().get("process_path_regex").is_none());
     }
 
+    fn domain_routing() -> Routing {
+        Routing {
+            apps: vec![AppRule::name("node")],
+            bypass_apps: vec![AppRule::name("chrome")],
+            domains: vec!["*.Corp.Example.com".into(), "corp.example.com".into(), "lan".into()],
+            ..Routing::default()
+        }
+    }
+
+    #[test]
+    fn domains_use_the_tunnel_for_every_app() {
+        let config = build_config(&tunnel(domain_routing(), &["10.8.0.2/24"]), &opts()).unwrap();
+        let rules = config["route"]["rules"].as_array().unwrap();
+        let domains = json!(["corp.example.com", "lan"]);
+
+        // Bypassed apps still win: they come first.
+        assert_eq!(rules[1]["process_path_regex"][0], r"(?i)(?:^|\\)chrome\.exe$");
+        assert_eq!(rules[1]["outbound"], DIRECT_TAG);
+        // Then the selected apps, then the domains from any app, each still
+        // limited to the allowed IPs. The tunnel has no IPv6, so IPv6 to
+        // them is refused instead of going around the tunnel.
+        assert_eq!(rules[3]["process_path_regex"][0], r"(?i)(?:^|\\)node\.exe$");
+        assert_eq!(rules[3]["outbound"], TUNNEL_TAG);
+        assert_eq!(
+            rules[4],
+            json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [{ "domain_suffix": domains }, { "ip_cidr": ["::/0"] }],
+                "action": "reject",
+            })
+        );
+        assert_eq!(
+            rules[5],
+            json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [{ "domain_suffix": domains }, { "ip_cidr": ["0.0.0.0/0"] }],
+                "outbound": TUNNEL_TAG,
+            })
+        );
+        assert_eq!(rules.len(), 6);
+
+        // Their lookups go to the tunnel's DNS; everything else stays normal.
+        assert_eq!(config["dns"]["rules"], json!([{ "domain_suffix": domains, "server": DNS_TUNNEL_TAG }]));
+        assert_eq!(config["dns"]["final"], DNS_DIRECT_TAG);
+        assert_eq!(config["dns"]["servers"][1]["tag"], DNS_TUNNEL_TAG);
+        assert_eq!(config["dns"]["servers"][1]["detour"], TUNNEL_TAG);
+    }
+
+    #[test]
+    fn domains_without_a_tunnel_dns_server_use_normal_dns() {
+        let mut t = tunnel(domain_routing(), &["10.8.0.2/24"]);
+        t.interface.dns.clear();
+        let config = build_config(&t, &opts()).unwrap();
+        assert!(config["dns"].get("rules").is_none());
+        assert_eq!(config["dns"]["servers"].as_array().unwrap().len(), 1);
+        let last = config["route"]["rules"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["type"], "logical");
+        assert_eq!(last["outbound"], TUNNEL_TAG);
+    }
+
+    #[test]
+    fn domains_only_change_dns_when_every_app_is_tunneled() {
+        let routing = Routing { app_mode: AppMode::All, ..domain_routing() };
+        let config = build_config(&tunnel(routing.clone(), &["10.8.0.2/24"]), &opts()).unwrap();
+        assert!(!config["route"].to_string().contains("domain_suffix"));
+        assert_eq!(config["dns"]["rules"][0]["server"], DNS_TUNNEL_TAG);
+
+        // With every lookup going to the tunnel already, no rule is needed.
+        let routing = Routing { dns_mode: DnsMode::Tunnel, ..routing };
+        let config = build_config(&tunnel(routing, &["10.8.0.2/24"]), &opts()).unwrap();
+        assert!(config["dns"].get("rules").is_none());
+        assert_eq!(config["dns"]["final"], DNS_TUNNEL_TAG);
+    }
+
+    #[test]
+    fn blocked_mode_refuses_domains_and_their_lookups() {
+        let routing = Routing { kill_switch: true, ..domain_routing() };
+        let blocked = build_config(&tunnel(routing, &["10.8.0.2/24"]), &EngineOptions { mode: EngineMode::Blocked, ..opts() }).unwrap();
+        let last = blocked["route"]["rules"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["type"], "logical");
+        assert_eq!(last["action"], "reject");
+        assert!(last.get("outbound").is_none());
+        assert_eq!(
+            blocked["dns"]["rules"],
+            json!([{ "domain_suffix": ["corp.example.com", "lan"], "action": "reject" }])
+        );
+        assert_eq!(blocked["dns"]["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(blocked["dns"]["final"], DNS_DIRECT_TAG);
+    }
+
     /// Validates generated configs with a real sing-box binary when one is
     /// available (run `pnpm fetch:engine` first). Skipped otherwise.
     #[test]
@@ -502,10 +647,12 @@ mod tests {
                 ],
                 bypass_apps: vec![AppRule::name("chrome")],
                 bypass_ips: vec!["192.168.0.0/16".parse().unwrap()],
+                domains: vec!["corp.example.com".into(), "lan".into()],
                 dns_mode: DnsMode::System,
                 kill_switch: true,
             },
             Routing { app_mode: AppMode::All, dns_mode: DnsMode::Tunnel, ..Routing::default() },
+            Routing { domains: vec!["corp.example.com".into()], ..Routing::default() },
         ];
         let hosts = [
             opts(),

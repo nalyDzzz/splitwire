@@ -14,7 +14,7 @@
 
 import type { Backend } from "./api";
 import { basename } from "./format";
-import { isCidr, ruleMatchesPath } from "./rules";
+import { inDomain, isCidr, parseDomain, ruleMatchesPath } from "./rules";
 import type {
   AppRule,
   CommandError,
@@ -68,7 +68,7 @@ const SEED: Tunnel[] = [
   {
     id: "t-work",
     name: "work",
-    interface: { privateKey: randomKey(), addresses: ["10.8.0.2/24"], dns: ["1.1.1.1"], mtu: null },
+    interface: { privateKey: randomKey(), addresses: ["10.8.0.2/24"], dns: ["10.8.0.1"], mtu: null },
     peer: {
       publicKey: randomKey(),
       presharedKey: randomKey(),
@@ -88,6 +88,8 @@ const SEED: Tunnel[] = [
       // httpd is in both lists, to show the conflict warning.
       bypassApps: names(["chrome", "Discord", "slack", "ms-teams", "Zoom", "steam", "Spotify", "httpd"]),
       bypassIps: [],
+      // Postman and Remote Desktop reach these through the tunnel without being selected.
+      domains: ["corp.example.com"],
       dnsMode: "system",
       killSwitch: false,
     },
@@ -108,6 +110,7 @@ const SEED: Tunnel[] = [
       apps: [],
       bypassApps: names(["Discord", "steam", "Spotify"]),
       bypassIps: ["192.168.0.0/16"],
+      domains: [],
       dnsMode: "tunnel",
       killSwitch: true,
     },
@@ -132,6 +135,8 @@ const SEED: Tunnel[] = [
       ],
       bypassApps: [],
       bypassIps: [],
+      // No DNS server on this tunnel, to show that note.
+      domains: ["lab.internal"],
       dnsMode: "system",
       killSwitch: false,
     },
@@ -240,13 +245,16 @@ const HOSTS: Record<string, [string, number, "tcp" | "udp"][]> = {
   "Spotify.exe": [["spclient.wg.spotify.com", 443, "tcp"], ["audio-ak.spotifycdn.com", 443, "tcp"]],
   "steam.exe": [["steamcommunity.com", 443, "tcp"], ["cache4-iad1.steamcontent.com", 80, "tcp"]],
   "ms-teams.exe": [["teams.microsoft.com", 443, "tcp"]],
+  "Postman.exe": [["api.corp.example.com", 443, "tcp"], ["postman-echo.com", 443, "tcp"]],
+  "mstsc.exe": [["build01.corp.example.com", 3389, "tcp"]],
 };
 
-function routeFor(tunnel: Tunnel, path: string): Route {
+function routeFor(tunnel: Tunnel, path: string, host: string): Route {
   const r = tunnel.routing;
   if (r.bypassApps.some((rule) => ruleMatchesPath(rule, path))) return "direct";
   if (r.appMode === "all") return "tunnel";
-  return r.apps.some((rule) => ruleMatchesPath(rule, path)) ? "tunnel" : "direct";
+  if (r.apps.some((rule) => ruleMatchesPath(rule, path))) return "tunnel";
+  return r.domains.some((domain) => inDomain(host, domain)) ? "tunnel" : "direct";
 }
 
 const DISCONNECTED: EngineStatus = {
@@ -284,6 +292,10 @@ function mockValidate(t: Tunnel): ValidationError[] {
     push("peer.endpoint", "Endpoint needs a port, like vpn.example.com:51820");
   if (!t.peer.allowedIps.length) push("peer.allowedIps", "Add at least one allowed IP, like 0.0.0.0/0");
   t.routing.apps.forEach((rule, i) => !rule.value.trim() && push(`routing.apps.${i}`, "App rule is empty"));
+  t.routing.domains.forEach((domain, i) => {
+    const parsed = parseDomain(domain);
+    if ("error" in parsed) push(`routing.domains.${i}`, "Enter a domain like corp.example.com");
+  });
   return errors;
 }
 
@@ -313,6 +325,11 @@ function mockParse(text: string, name: string): ImportedTunnel {
     }
   }
   const dns = list("DNS").filter((d) => /^[0-9a-f.:]+$/i.test(d));
+  // Search domains become tunnel domains.
+  const domains = list("DNS")
+    .filter((d) => !dns.includes(d))
+    .map(parseDomain)
+    .flatMap((p) => ("domain" in p ? [p.domain] : []));
   const keepalive = Number(get("PersistentKeepalive")[0] ?? 0);
   return {
     tunnel: {
@@ -331,6 +348,7 @@ function mockParse(text: string, name: string): ImportedTunnel {
         apps,
         bypassApps,
         bypassIps: list("DisallowedIPs").map(cidr).filter(isCidr),
+        domains,
         dnsMode: dns.length && !apps.length ? "tunnel" : "system",
         killSwitch: false,
       },
@@ -344,7 +362,7 @@ function sampleConf(): string {
     "[Interface]",
     `PrivateKey = ${randomKey()}`,
     "Address = 10.8.0.3/24",
-    "DNS = 1.1.1.1",
+    "DNS = 10.8.0.1, corp.example.com",
     "",
     "[Peer]",
     `PublicKey = ${randomKey()}`,
@@ -428,7 +446,7 @@ export function createMockBackend(): Backend {
       network,
       host,
       port,
-      route: routeFor(tunnel, proc.path),
+      route: routeFor(tunnel, proc.path, host),
       upload: Math.floor(Math.random() * 40_000),
       download: Math.floor(Math.random() * 400_000),
       startedAt: new Date(Date.now() - Math.random() * 600_000).toISOString(),

@@ -1,5 +1,5 @@
-// UI-side helpers for app rules and IP ranges. Matching mirrors
-// AppRule::to_path_regex in crates/splitwire-core/src/model.rs.
+// UI-side helpers for app rules, IP ranges and domains. Matching mirrors
+// AppRule::to_path_regex and check_domain in crates/splitwire-core/src/model.rs.
 
 import { basename } from "./format";
 import type { AppRule, AppRuleKind, ProcessInfo, Routing } from "./types";
@@ -155,4 +155,39 @@ export function splitList(s: string): string[] {
     .split(/[\s,]+/)
     .map((x) => x.trim())
     .filter(Boolean);
+}
+
+// ---- Domains ----
+
+const DOMAIN_LABEL = /^(?!-)[a-z0-9_-]{1,63}(?<!-)$/;
+
+/**
+ * Turns what people paste ("https://Wiki.Corp.example.com/page",
+ * "*.corp.example.com") into the form rules match: "wiki.corp.example.com",
+ * "corp.example.com". International names become their xn-- form.
+ */
+export function parseDomain(input: string): { domain: string } | { error: string } {
+  let value = input.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  value = (value.split(/[/?#]/)[0] ?? "").replace(/^.*@/, "");
+  if (!isIp(value)) value = value.replace(/:\d*$/, "");
+  value = value.replace(/^\*\./, "").replace(/^\.+|\.+$/g, "");
+  if (isIp(value) || isIp(value.replace(/^\[|\]$/g, ""))) return { error: "Use a domain here, not an IP address" };
+  let host: string;
+  try {
+    host = new URL(`http://${value}`).hostname;
+  } catch {
+    host = "";
+  }
+  // The URL parser reads shorthand like "10.1" as an IPv4 address.
+  if (isIp(host)) return { error: "Use a domain here, not an IP address" };
+  if (!host || host.length > 253 || !host.split(".").every((label) => DOMAIN_LABEL.test(label))) {
+    return { error: `“${input.trim()}” isn't a domain, like corp.example.com` };
+  }
+  return { domain: host };
+}
+
+/** Whether `host` is `domain` or one of its subdomains. */
+export function inDomain(host: string, domain: string): boolean {
+  const h = host.toLowerCase();
+  return h === domain || h.endsWith(`.${domain}`);
 }

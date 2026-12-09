@@ -151,6 +151,7 @@ export function ImportDialog() {
           <Row label="DNS">{t.interface.dns.join(", ") || "Your network's"}</Row>
           <Row label="Through tunnel" plain>
             {t.routing.appMode === "all" ? "All apps" : plural(t.routing.apps.length, "selected app")}
+            {t.routing.domains.length > 0 && `, ${t.routing.domains.join(", ")}`}
           </Row>
           <Row label="Always direct" plain>
             {plural(t.routing.bypassApps.length, "app")}

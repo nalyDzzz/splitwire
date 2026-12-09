@@ -29,12 +29,13 @@ It's free and open source, a replacement for tools like TunnlTo.
 
 - **Pick apps visually.** Choose from running programs with their real icons, or match by exe name, exact path, a whole folder, or a keyword.
 - **Two modes.** Only the selected apps use the tunnel, or every app except a bypass list.
+- **Tunnel domains.** Send chosen domains, like `corp.example.com`, through the tunnel whichever app opens them, and look them up with the tunnel's DNS. Internal sites work in your normal browser while the rest of its traffic stays direct.
 - **See it working.**
   - Live upload and download per route.
   - A live connection list showing which app went where.
   - A health check that proves traffic actually gets through the tunnel, not just that it's "connected".
 - **Stays connected.** If the tunnel drops, Splitwire brings it back on its own. With the kill switch on, the tunnel's apps are blocked until it's back instead of falling back to your normal connection.
-- **Imports your existing configs.** Standard WireGuard `.conf` files, plus TunnlTo/WireSock `AllowedApps`, `DisallowedApps` and `DisallowedIPs`.
+- **Imports your existing configs.** Standard WireGuard `.conf` files, plus TunnlTo/WireSock `AllowedApps`, `DisallowedApps` and `DisallowedIPs`. Search domains in `DNS` become tunnel domains.
 - **Lives in the tray.** Connect, disconnect, launch at login, and auto-connect.
 - **Updates itself.** When a new release is out, an update button appears; one click installs it and reconnects your tunnel. Updates are signed and verified before they run.
 - **Secure by design.** The app runs without admin rights; a small background service does the privileged work. Saved tunnels are encrypted with Windows DPAPI. See [SECURITY.md](SECURITY.md).
@@ -82,16 +83,19 @@ The engine is [sing-box](https://github.com/SagerNet/sing-box), pinned and check
 
 A connection goes through the tunnel when all of these hold:
 
-1. Its app is in scope: either all apps, or one of the selected apps.
+1. It's in scope: all apps are, or its app is one of the selected apps, or it goes to one of the tunnel domains.
 2. Its app isn't on the bypass list.
 3. Its destination is inside the peer's `AllowedIPs`.
 4. Its destination isn't on the bypass IP list.
 
 Bypass always wins. Bypassed destinations are left out of the adapter's routes, so Windows sends them out your normal connection and the engine never touches them. If the tunnel has no IPv6 address, tunneled apps' IPv6 traffic is refused rather than leaked, so they fall back to IPv4.
 
+The engine recognizes a tunnel domain from the connection itself (the site name in an HTTPS or HTTP request), or from the DNS lookup the app made before connecting, since every lookup passes through the engine while a tunnel is up.
+
 ## Good to know
 
-- **DNS is all-or-nothing.** Windows resolves names for every app in one system service, so lookups can't be split per app. Each tunnel either uses your normal DNS or sends every lookup through the tunnel.
+- **DNS is set per tunnel, not per app.** Windows resolves names for every app in one system service, so lookups can't be split per app. Each tunnel either uses your normal DNS or sends every lookup through the tunnel. Tunnel domains are the exception: their lookups go to the tunnel's DNS server either way.
+- **Tunnel domains are recognized by name.** For web traffic the name is in the request. For anything else, like SSH or a database, Splitwire relies on the app's DNS lookup. Splitwire clears the Windows DNS cache whenever its engine starts, so names get looked up again. Apps that do their own encrypted DNS (DNS over HTTPS), or keep an address in memory across a reconnect, are only recognized for web traffic.
 - **Local network traffic stays local.** Addresses on your own subnet don't go through the tunnel.
 - **Peer-to-peer apps may need a direct destination.** Windows can't route by app, so direct traffic from other apps, including Always direct apps, still passes through Splitwire's adapter. Most apps can't tell. Apps that connect peer to peer, like RustDesk, can: they see the adapter's address as their own and fail to connect. Add their server under Direct destinations, which skips the adapter entirely.
 - **Other VPN clients.** Keep other VPNs disconnected while Splitwire is connected. Having them installed is fine.
@@ -131,7 +135,6 @@ pnpm build       # the installer
 
 ## Roadmap
 
-- Split DNS for chosen domains
 - Several tunnels at once, each with its own apps
 - OpenVPN and OpenConnect tunnels (sing-box already ships both)
 - Signed installer (no more SmartScreen warning)
