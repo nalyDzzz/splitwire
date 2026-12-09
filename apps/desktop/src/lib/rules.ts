@@ -186,6 +186,18 @@ export function parseDomain(input: string): { domain: string } | { error: string
   return { domain: host };
 }
 
+/**
+ * A Direct destination hostname, from what people paste, like parseDomain.
+ * One exact name, since Splitwire has to look it up: no wildcards.
+ */
+export function parseHost(input: string): { host: string } | { error: string } {
+  if (input.trim().startsWith("*")) {
+    return { error: "Wildcards can't be looked up. Enter one exact name, like home.example.com" };
+  }
+  const parsed = parseDomain(input);
+  return "domain" in parsed ? { host: parsed.domain } : { error: `“${input.trim()}” isn't an IP address, range or hostname` };
+}
+
 /** Whether `host` is `domain` or one of its subdomains. */
 export function inDomain(host: string, domain: string): boolean {
   const h = host.toLowerCase();

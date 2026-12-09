@@ -52,7 +52,8 @@ pub struct Peer {
 /// A connection is tunneled when it's in scope (its app is every app or one
 /// of `apps`, or its destination is one of `domains`), its app is not in
 /// `bypass_apps`, its destination is inside the peer's allowed IPs, and its
-/// destination is not in `bypass_ips`. Bypass rules always win.
+/// destination is not in `bypass_ips` or `bypass_hosts`. Bypass rules always
+/// win.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Routing {
@@ -63,6 +64,11 @@ pub struct Routing {
     pub bypass_apps: Vec<AppRule>,
     /// Destinations that never use the tunnel.
     pub bypass_ips: Vec<IpNet>,
+    /// Hostnames whose addresses never use the tunnel. The service looks them
+    /// up when it connects and every few minutes while connected, and treats
+    /// their addresses like `bypass_ips`. Meant for names whose addresses
+    /// rarely change, like a home server on dynamic DNS.
+    pub bypass_hosts: Vec<String>,
     /// Domains, and their subdomains, that use the tunnel whichever app
     /// connects to them. Their lookups go to the tunnel's DNS server, if it
     /// has one, even when `dns_mode` is [`DnsMode::System`].
@@ -80,6 +86,7 @@ impl Default for Routing {
             apps: Vec::new(),
             bypass_apps: Vec::new(),
             bypass_ips: Vec::new(),
+            bypass_hosts: Vec::new(),
             domains: Vec::new(),
             dns_mode: DnsMode::System,
             kill_switch: false,
@@ -242,16 +249,39 @@ pub fn check_domain(input: &str) -> Result<(), &'static str> {
     if domain.parse::<IpAddr>().is_ok() {
         return Err("Use a domain name here, not an IP address");
     }
+    if !is_dns_name(&domain) {
+        return Err("Enter a domain like corp.example.com");
+    }
+    Ok(())
+}
+
+/// Checks a hostname for [`Routing::bypass_hosts`], after [`normalize_domain`].
+/// Unlike a tunnel domain it's one exact name, since the service looks it up.
+pub fn check_host(input: &str) -> Result<(), &'static str> {
+    if input.trim().starts_with('*') {
+        return Err("Wildcards can't be looked up. Enter one exact name, like home.example.com");
+    }
+    let host = normalize_domain(input);
+    if host.is_empty() {
+        return Err("Hostname is empty");
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return Err("This is an IP address; add it as an address instead");
+    }
+    if !is_dns_name(&host) {
+        return Err("Enter a hostname like home.example.com");
+    }
+    Ok(())
+}
+
+fn is_dns_name(name: &str) -> bool {
     let valid_label = |label: &str| {
         (1..=63).contains(&label.len())
             && !label.starts_with('-')
             && !label.ends_with('-')
             && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     };
-    if domain.len() > 253 || !domain.split('.').all(valid_label) {
-        return Err("Enter a domain like corp.example.com");
-    }
-    Ok(())
+    name.len() <= 253 && name.split('.').all(valid_label)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -369,6 +399,11 @@ impl Tunnel {
         for (i, rule) in self.routing.bypass_apps.iter().enumerate() {
             rule.validate(&format!("routing.bypassApps.{i}"), &mut errors);
         }
+        for (i, host) in self.routing.bypass_hosts.iter().enumerate() {
+            if let Err(message) = check_host(host) {
+                err(&mut errors, &format!("routing.bypassHosts.{i}"), message);
+            }
+        }
         for (i, domain) in self.routing.domains.iter().enumerate() {
             if let Err(message) = check_domain(domain) {
                 err(&mut errors, &format!("routing.domains.{i}"), message);
@@ -444,6 +479,7 @@ mod tests {
             },
             routing: Routing {
                 apps: vec![AppRule::name(r"C:\x\node.exe")],
+                bypass_hosts: vec!["home.example.net".into(), "*.example.net".into()],
                 domains: vec!["corp.example.com".into(), "10.0.0.1".into()],
                 ..Routing::default()
             },
@@ -459,6 +495,7 @@ mod tests {
                 "peer.endpoint",
                 "peer.allowedIps",
                 "routing.apps.0",
+                "routing.bypassHosts.1",
                 "routing.domains.1"
             ]
         );
@@ -475,5 +512,23 @@ mod tests {
             assert!(check_domain(bad).is_err(), "{bad}");
         }
         assert!(check_domain(&format!("{}.com", "a".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn hosts_are_exact_names() {
+        for ok in ["home.example.net", "Home.Example.NET.", "nas", "xn--bcher-kva.example"] {
+            assert!(check_host(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "*.example.net", "*", "203.0.113.7", "::1", "exa mple.net", "-bad.net", "a..b", "https://x.net"] {
+            assert!(check_host(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn routing_without_bypass_hosts_still_loads() {
+        // Saved by 0.4.0 and earlier.
+        let routing: Routing = serde_json::from_str(r#"{"appMode":"all","bypassIps":["10.0.0.0/8"]}"#).unwrap();
+        assert!(routing.bypass_hosts.is_empty());
+        assert_eq!(routing.bypass_ips.len(), 1);
     }
 }

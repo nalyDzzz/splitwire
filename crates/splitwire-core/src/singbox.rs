@@ -48,6 +48,9 @@ pub struct EngineOptions {
     /// The peer's address as resolved by the service. Used instead of the
     /// endpoint's hostname, so starting the engine never waits on DNS.
     pub peer_address: Option<IpAddr>,
+    /// Addresses of the tunnel's `bypass_hosts`, as resolved by the service.
+    /// They go direct like `bypass_ips`.
+    pub bypass_addresses: Vec<IpAddr>,
 }
 
 pub fn build_config(tunnel: &Tunnel, opts: &EngineOptions) -> Result<Value, String> {
@@ -104,6 +107,7 @@ pub fn build_config(tunnel: &Tunnel, opts: &EngineOptions) -> Result<Value, Stri
 
     // Where in-scope traffic goes.
     let to_tunnel = if blocked { json!({ "action": "reject" }) } else { json!({ "outbound": TUNNEL_TAG }) };
+    let bypass = bypass_nets(tunnel, opts);
 
     let mut tun = json!({
         "type": "tun",
@@ -130,8 +134,8 @@ pub fn build_config(tunnel: &Tunnel, opts: &EngineOptions) -> Result<Value, Stri
     // each connection from its own socket, so apps see the adapter's address
     // as their own and the outside sees a different port. Peer-to-peer apps
     // (remote desktop, games) advertise that address and fail to connect.
-    if !routing.bypass_ips.is_empty() {
-        tun["route_exclude_address"] = json!(nets(&routing.bypass_ips));
+    if !bypass.is_empty() {
+        tun["route_exclude_address"] = json!(nets(&bypass));
     }
 
     Ok(json!({
@@ -144,7 +148,7 @@ pub fn build_config(tunnel: &Tunnel, opts: &EngineOptions) -> Result<Value, Stri
             "auto_detect_interface": true,
             "find_process": true,
             "default_domain_resolver": DNS_DIRECT_TAG,
-            "rules": route_rules(tunnel, &domains, opts.host_ipv6, &to_tunnel),
+            "rules": route_rules(tunnel, &domains, &bypass, opts.host_ipv6, &to_tunnel),
             "final": DIRECT_TAG,
         },
         "experimental": {
@@ -191,6 +195,18 @@ fn wireguard_endpoint(tunnel: &Tunnel, peer_address: Option<IpAddr>) -> Result<V
     Ok(wireguard)
 }
 
+/// Destinations that go direct: `bypass_ips`, then the addresses found for
+/// `bypass_hosts`, without duplicates.
+fn bypass_nets(tunnel: &Tunnel, opts: &EngineOptions) -> Vec<IpNet> {
+    let mut out = tunnel.routing.bypass_ips.clone();
+    for net in opts.bypass_addresses.iter().map(|ip| IpNet::from(*ip)) {
+        if !out.contains(&net) {
+            out.push(net);
+        }
+    }
+    out
+}
+
 /// The tunnel's domains as rules match them, without duplicates.
 fn domains(tunnel: &Tunnel) -> Vec<String> {
     let mut domains: Vec<String> = tunnel.routing.domains.iter().map(|d| normalize_domain(d)).collect();
@@ -201,7 +217,7 @@ fn domains(tunnel: &Tunnel) -> Vec<String> {
 
 /// `to_tunnel` is merged into the rules that pick tunneled traffic: an
 /// outbound normally, a reject action in [`EngineMode::Blocked`].
-fn route_rules(tunnel: &Tunnel, domains: &[String], host_ipv6: bool, to_tunnel: &Value) -> Vec<Value> {
+fn route_rules(tunnel: &Tunnel, domains: &[String], bypass: &[IpNet], host_ipv6: bool, to_tunnel: &Value) -> Vec<Value> {
     let routing = &tunnel.routing;
     // Refusing straight away (TCP reset / ICMP unreachable) makes apps fall
     // back to IPv4 at once, instead of waiting on a connection that can't work.
@@ -222,11 +238,19 @@ fn route_rules(tunnel: &Tunnel, domains: &[String], host_ipv6: bool, to_tunnel: 
     if !routing.bypass_apps.is_empty() {
         rules.push(json!({ "process_path_regex": regexes(&routing.bypass_apps), "outbound": DIRECT_TAG }));
     }
-    if !routing.bypass_ips.is_empty() {
+    if !bypass.is_empty() {
         // These normally never reach the adapter (see route_exclude_address),
         // but anything that still does, such as an app bound to the adapter's
         // address, must not end up in the tunnel.
-        rules.push(json!({ "ip_cidr": nets(&routing.bypass_ips), "outbound": DIRECT_TAG }));
+        rules.push(json!({ "ip_cidr": nets(bypass), "outbound": DIRECT_TAG }));
+    }
+    if !routing.bypass_hosts.is_empty() {
+        // A host's new address reaches the adapter until the service has
+        // looked it up again. Recognized by name, it still goes direct.
+        let mut hosts: Vec<String> = routing.bypass_hosts.iter().map(|h| normalize_domain(h)).collect();
+        hosts.sort();
+        hosts.dedup();
+        rules.push(json!({ "domain": hosts, "outbound": DIRECT_TAG }));
     }
     let scopes = match routing.app_mode {
         // Every app is in scope already, so domains add nothing.
@@ -350,6 +374,7 @@ mod tests {
             log_level: "info".into(),
             host_ipv6: true,
             peer_address: None,
+            bypass_addresses: Vec::new(),
         }
     }
 
@@ -389,6 +414,7 @@ mod tests {
             apps: vec![AppRule::name("node.exe")],
             bypass_apps: vec![AppRule::name("chrome")],
             bypass_ips: vec!["10.0.0.0/8".parse().unwrap()],
+            bypass_hosts: Vec::new(),
             domains: Vec::new(),
             dns_mode: DnsMode::System,
             kill_switch: false,
@@ -427,6 +453,35 @@ mod tests {
         // Nothing to exclude: the key is left out.
         let config = build_config(&tunnel(Routing::default(), &["10.8.0.2/24"]), &opts()).unwrap();
         assert!(config["inbounds"][0].get("route_exclude_address").is_none());
+    }
+
+    #[test]
+    fn bypassed_hosts_skip_the_adapter_by_address_and_go_direct_by_name() {
+        let routing = Routing {
+            bypass_ips: vec!["203.0.113.7/32".parse().unwrap()],
+            bypass_hosts: vec!["Home.Example.net.".into(), "home.example.net".into()],
+            app_mode: AppMode::All,
+            ..Routing::default()
+        };
+        let resolved = EngineOptions {
+            bypass_addresses: vec!["203.0.113.7".parse().unwrap(), "198.51.100.20".parse().unwrap()],
+            ..opts()
+        };
+        let config = build_config(&tunnel(routing, &["10.8.0.2/24"]), &resolved).unwrap();
+        let excluded = json!(["203.0.113.7/32", "198.51.100.20/32"]);
+        assert_eq!(config["inbounds"][0]["route_exclude_address"], excluded);
+
+        // Both go direct before anything can pick the tunnel.
+        let rules = config["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[1], json!({ "ip_cidr": excluded, "outbound": DIRECT_TAG }));
+        assert_eq!(rules[2], json!({ "domain": ["home.example.net"], "outbound": DIRECT_TAG }));
+        assert_eq!(rules.last().unwrap()["outbound"], TUNNEL_TAG);
+
+        // A host that hasn't resolved still goes direct by name.
+        let routing = Routing { bypass_hosts: vec!["home.example.net".into()], ..Routing::default() };
+        let config = build_config(&tunnel(routing, &["10.8.0.2/24"]), &opts()).unwrap();
+        assert!(config["inbounds"][0].get("route_exclude_address").is_none());
+        assert_eq!(config["route"]["rules"][1]["domain"], json!(["home.example.net"]));
     }
 
     #[test]
@@ -492,6 +547,7 @@ mod tests {
             apps: vec![AppRule::name("qbittorrent")],
             bypass_apps: vec![AppRule::name("chrome")],
             bypass_ips: vec!["10.0.0.0/8".parse().unwrap()],
+            bypass_hosts: Vec::new(),
             domains: Vec::new(),
             dns_mode: DnsMode::System,
             kill_switch: true,
@@ -556,7 +612,7 @@ mod tests {
         // limited to the allowed IPs. The tunnel has no IPv6, so IPv6 to
         // them is refused instead of going around the tunnel.
         assert_eq!(rules[3]["process_path_regex"][0], r"(?i)(?:^|\\)node\.exe$");
-        assert_eq!(rules[3]["outbound"], TUNNEL_TAG);
+        assert_eq!(rules.last().unwrap()["outbound"], TUNNEL_TAG);
         assert_eq!(
             rules[4],
             json!({
@@ -647,6 +703,7 @@ mod tests {
                 ],
                 bypass_apps: vec![AppRule::name("chrome")],
                 bypass_ips: vec!["192.168.0.0/16".parse().unwrap()],
+                bypass_hosts: vec!["home.example.net".into()],
                 domains: vec!["corp.example.com".into(), "lan".into()],
                 dns_mode: DnsMode::System,
                 kill_switch: true,
@@ -660,6 +717,10 @@ mod tests {
             EngineOptions { peer_address: Some("203.0.113.10".parse().unwrap()), ..opts() },
             EngineOptions { mode: EngineMode::Blocked, ..opts() },
             EngineOptions { mode: EngineMode::Blocked, host_ipv6: false, ..opts() },
+            EngineOptions {
+                bypass_addresses: vec!["198.51.100.20".parse().unwrap(), "2001:db8::20".parse().unwrap()],
+                ..opts()
+            },
         ];
         for (routing, host) in routings.iter().flat_map(|r| hosts.iter().map(move |h| (r.clone(), h))) {
             let config = build_config(&tunnel(routing, &["10.8.0.2/24"]), host).unwrap();

@@ -14,7 +14,7 @@
 
 import type { Backend } from "./api";
 import { basename } from "./format";
-import { inDomain, isCidr, parseDomain, ruleMatchesPath } from "./rules";
+import { inDomain, isCidr, parseDomain, parseHost, ruleMatchesPath } from "./rules";
 import type {
   AppRule,
   CommandError,
@@ -88,6 +88,7 @@ const SEED: Tunnel[] = [
       // httpd is in both lists, to show the conflict warning.
       bypassApps: names(["chrome", "Discord", "slack", "ms-teams", "Zoom", "steam", "Spotify", "httpd"]),
       bypassIps: [],
+      bypassHosts: [],
       // Postman and Remote Desktop reach these through the tunnel without being selected.
       domains: ["corp.example.com"],
       dnsMode: "system",
@@ -110,6 +111,7 @@ const SEED: Tunnel[] = [
       apps: [],
       bypassApps: names(["Discord", "steam", "Spotify"]),
       bypassIps: ["192.168.0.0/16"],
+      bypassHosts: ["remote.example.net"],
       domains: [],
       dnsMode: "tunnel",
       killSwitch: true,
@@ -135,6 +137,7 @@ const SEED: Tunnel[] = [
       ],
       bypassApps: [],
       bypassIps: [],
+      bypassHosts: [],
       // No DNS server on this tunnel, to show that note.
       domains: ["lab.internal"],
       dnsMode: "system",
@@ -292,6 +295,9 @@ function mockValidate(t: Tunnel): ValidationError[] {
     push("peer.endpoint", "Endpoint needs a port, like vpn.example.com:51820");
   if (!t.peer.allowedIps.length) push("peer.allowedIps", "Add at least one allowed IP, like 0.0.0.0/0");
   t.routing.apps.forEach((rule, i) => !rule.value.trim() && push(`routing.apps.${i}`, "App rule is empty"));
+  t.routing.bypassHosts.forEach((host, i) => {
+    if ("error" in parseHost(host)) push(`routing.bypassHosts.${i}`, "Enter a hostname like home.example.com");
+  });
   t.routing.domains.forEach((domain, i) => {
     const parsed = parseDomain(domain);
     if ("error" in parsed) push(`routing.domains.${i}`, "Enter a domain like corp.example.com");
@@ -348,6 +354,7 @@ function mockParse(text: string, name: string): ImportedTunnel {
         apps,
         bypassApps,
         bypassIps: list("DisallowedIPs").map(cidr).filter(isCidr),
+        bypassHosts: [],
         domains,
         dnsMode: dns.length && !apps.length ? "tunnel" : "system",
         killSwitch: false,

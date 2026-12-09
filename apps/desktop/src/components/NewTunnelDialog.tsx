@@ -71,6 +71,7 @@ export function NewTunnelDialog() {
         apps: [],
         bypassApps: [],
         bypassIps: [],
+        bypassHosts: [],
         domains: [],
         dnsMode: "system",
         killSwitch: false,
