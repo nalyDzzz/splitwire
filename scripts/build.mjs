@@ -57,14 +57,17 @@ function buildArchPackage() {
   // Under the name of the release's source, so makepkg doesn't download that.
   const version = readFileSync(join(recipe, "PKGBUILD"), "utf8").match(/^_version=(.+)$/m)[1];
   const name = `splitwire-${version}`;
-  const files = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"], { cwd: root });
+  const files = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"], {
+    cwd: root,
+    maxBuffer: 64 * 1024 * 1024,
+  });
   const tar = spawnSync(
     "tar",
     ["--null", "--files-from=-", "--ignore-failed-read", `--transform=flags=r;s,^,${name}/,`, "-czf", join(work, `${name}.tar.gz`)],
     { cwd: root, input: files.stdout, stdio: ["pipe", "inherit", "inherit"] },
   );
   if (files.status !== 0 || tar.status !== 0) {
-    console.error("Couldn't pack the source.");
+    console.error(`Couldn't pack the source. ${files.error?.message ?? files.stderr ?? ""}`);
     process.exit(1);
   }
 
