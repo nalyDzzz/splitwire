@@ -39,12 +39,12 @@ tauri-plugin-updater = "2"
 [target.'cfg(target_os = "linux")'.dependencies]
 # The version Tauri uses.
 gtk = "0.18"
-sha2 = "0.10"
+sha2 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 png = "0.18"
 windows-service = "0.8"
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
