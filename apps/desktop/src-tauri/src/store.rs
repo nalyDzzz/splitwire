@@ -98,6 +98,7 @@ impl Store {
 
     pub fn remove(&mut self, id: &str) -> anyhow::Result<()> {
         self.tunnels.retain(|t| t.id != id);
+        self.sync_last_tunnel();
         if self.settings.last_tunnel_id.as_deref() == Some(id) {
             self.settings.last_tunnel_id = None;
             self.save_settings()?;
@@ -112,6 +113,22 @@ impl Store {
 
     pub fn save_settings(&self) -> anyhow::Result<()> {
         write_atomic(&self.dir.join(SETTINGS_FILE), &serde_json::to_vec_pretty(&self.settings)?)
+    }
+
+    /// Picks up the tunnel used last from disk: `splitwire connect` in a
+    /// terminal changes it while the app runs.
+    pub fn sync_last_tunnel(&mut self) {
+        let saved = fs::read(self.dir.join(SETTINGS_FILE)).ok().and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok());
+        if let Some(saved) = saved {
+            self.settings.last_tunnel_id = saved.last_tunnel_id;
+        }
+    }
+
+    /// Changes the settings a person can edit. The tunnel used last isn't one.
+    pub fn update_settings(&mut self, settings: Settings) -> anyhow::Result<()> {
+        self.sync_last_tunnel();
+        self.settings = Settings { last_tunnel_id: self.settings.last_tunnel_id.take(), ..settings };
+        self.save_settings()
     }
 
     /// Remembers a tunnel to reconnect once the updated app starts.
@@ -252,6 +269,32 @@ mod tests {
         reloaded.set_resume("abc").unwrap();
         assert_eq!(reloaded.take_resume().as_deref(), Some("abc"));
         assert_eq!(reloaded.take_resume(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn follows_the_tunnel_another_process_used_last() {
+        let dir = std::env::temp_dir().join(format!("splitwire-last-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut app = Store::load(dir.clone()).unwrap();
+        app.settings.last_tunnel_id = Some("a".into());
+        app.save_settings().unwrap();
+        let from_window = app.settings.clone();
+
+        let mut cli = Store::load(dir.clone()).unwrap();
+        cli.settings.last_tunnel_id = Some("b".into());
+        cli.save_settings().unwrap();
+
+        // The window still thinks it's "a" when it saves an unrelated change.
+        app.update_settings(Settings { close_to_tray: false, ..from_window }).unwrap();
+        assert_eq!(app.settings.last_tunnel_id.as_deref(), Some("b"));
+        let saved = Store::load(dir.clone()).unwrap().settings;
+        assert_eq!((saved.last_tunnel_id.as_deref(), saved.close_to_tray), (Some("b"), false));
+
+        cli.settings.last_tunnel_id = Some("c".into());
+        cli.save_settings().unwrap();
+        app.sync_last_tunnel();
+        assert_eq!(app.settings.last_tunnel_id.as_deref(), Some("c"));
         let _ = fs::remove_dir_all(&dir);
     }
 

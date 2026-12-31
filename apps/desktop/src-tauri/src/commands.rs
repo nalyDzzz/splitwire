@@ -282,8 +282,7 @@ pub fn update_settings(app: AppHandle, state: State<'_, AppState>, settings: Set
         result.map_err(|e| CommandError::other(format!("Couldn't change launch at login: {e}")))?;
     }
     let mut store = state.store.lock().unwrap();
-    store.settings = settings;
-    store.save_settings()?;
+    store.update_settings(settings)?;
     Ok(store.settings.clone())
 }
 

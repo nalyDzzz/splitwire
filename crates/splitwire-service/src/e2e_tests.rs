@@ -318,6 +318,8 @@ fn tcp_round_trips_through_a_real_wireguard_tunnel() {
     config["inbounds"] = json!([socks_inbound(socks_port)]);
     let client = start(&fixture.exe, &config);
     wait_for_port(socks_port);
+    // The engine opens its API a little after the proxy.
+    wait_for_port(api_port);
 
     let mut stream = socks_connect(socks_port, fixture.echo);
     stream.write_all(b"hello through the tunnel\n").unwrap();
@@ -389,6 +391,8 @@ fn tunnel_domains_resolve_and_route_through_the_tunnel() {
     config["route"]["rules"].as_array_mut().unwrap().insert(0, json!({ "inbound": "dns-in", "action": "hijack-dns" }));
     let client = start(&fixture.exe, &config);
     wait_for_port(socks_port);
+    // The engine opens its API a little after the proxy.
+    wait_for_port(api_port);
     let api = ClashApi::new(SocketAddr::from((Ipv4Addr::LOCALHOST, api_port)), "e2e");
     let route_to_echo = || {
         let snapshot = api.connections().unwrap();

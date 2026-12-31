@@ -81,11 +81,12 @@ async fn connect(name: Option<&str>) -> anyhow::Result<String> {
     }
     let (id, name) = (tunnel.id.clone(), tunnel.name.clone());
     let options = ConnectOptions { health_check: store.settings.health_check };
-    service_client::request(Request::Connect { tunnel: Box::new(tunnel), options }).await?;
+    // Saved first, so the app sees it when the service reports the tunnel.
     if store.settings.last_tunnel_id.as_deref() != Some(&id) {
         store.settings.last_tunnel_id = Some(id);
         store.save_settings()?;
     }
+    service_client::request(Request::Connect { tunnel: Box::new(tunnel), options }).await?;
     Ok(format!("Connected to {name}"))
 }
 

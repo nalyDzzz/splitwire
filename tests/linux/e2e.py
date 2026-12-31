@@ -125,6 +125,11 @@ def setup():
     if not os.path.exists("/usr/local/bin/linkedapp"):
         os.symlink(f"{WORK}/otherapp", "/usr/local/bin/linkedapp")
 
+    # Copies, because AppArmor on the host may confine the originals by path,
+    # even in a container: Ubuntu's `wg` can't read a key in this folder.
+    for tool in ("wg", "dnsmasq"):
+        shutil.copy(shutil.which(tool), f"{WORK}/{tool}")
+
     for who in ("client", "server"):
         KEYS[who] = sh("wg genkey")
         KEYS[f"{who}_pub"] = sh(f"echo {KEYS[who]} | wg pubkey")
@@ -136,7 +141,7 @@ def setup():
     isp = "ip netns exec isp "
     sh(isp + "sh -ec 'ip link set lo up; ip addr add 10.200.0.1/24 dev uplink; ip -6 addr add 2001:db8:200::1/64 dev uplink nodad; ip link set uplink up; "
        f"ip addr add {WEB}/32 dev lo; ip -6 addr add {WEB6}/128 dev lo'")
-    sh(isp + f"sh -ec 'ip link add wg0 type wireguard; wg set wg0 listen-port 51820 private-key {WORK}/server.key "
+    sh(isp + f"sh -ec 'ip link add wg0 type wireguard; {WORK}/wg set wg0 listen-port 51820 private-key {WORK}/server.key "
        f"peer {KEYS['client_pub']} allowed-ips 10.99.0.2/32,fd99::2/128; "
        "ip addr add 10.99.0.1/24 dev wg0; ip -6 addr add fd99::1/64 dev wg0 nodad; ip link set wg0 up'")
     sh("ip route del default; ip -6 route del default", check=False)
@@ -163,7 +168,7 @@ def setup():
     spawn(f"ip netns exec lan python3 {WORK}/web.py 80")
     spawn(f"python3 {WORK}/web.py 8088")
     # The same names mean different things on each side, to tell who answered.
-    dns = isp + "dnsmasq --keep-in-foreground --conf-file=/dev/null --no-resolv --no-hosts --bind-interfaces "
+    dns = isp + f"{WORK}/dnsmasq --keep-in-foreground --conf-file=/dev/null --no-resolv --no-hosts --bind-interfaces "
     spawn(dns + f"--listen-address=10.200.0.1 --except-interface=lo --address=/vpn.test/10.200.0.1 --address=/who.test/192.0.2.1 --address=/corp.test/192.0.2.1 --address=/web.test/{WEB}")
     spawn(dns + f"--listen-address=10.99.0.1 --except-interface=lo --address=/who.test/192.0.2.99 --address=/corp.test/{WEB}")
     # Linked first: resolved would use the DNS servers of a file it doesn't own.

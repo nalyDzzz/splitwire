@@ -170,6 +170,10 @@ async fn poll_status(app: AppHandle) {
     loop {
         let status = service_client::probe(&mut versions).await;
         if last.as_ref() != Some(&status) {
+            let tunnel = |status: &ServiceStatus| status.engine().map(|e| (e.state, e.tunnel_id.clone()));
+            if last.as_ref().map(tunnel) != Some(tunnel(&status)) {
+                state.store.lock().unwrap().sync_last_tunnel();
+            }
             *state.status.lock().unwrap() = status.clone();
             let _ = app.emit("service-status", &status);
             if let Some(tray) = state.tray.lock().unwrap().as_mut() {
@@ -192,6 +196,7 @@ pub(crate) fn refresh(app: &AppHandle) {
 pub(crate) async fn connect_tunnel(app: &AppHandle, state: &AppState, tunnel_id: &str) -> Result<(), CommandError> {
     let (tunnel, options) = {
         let mut store = state.store.lock().unwrap();
+        store.sync_last_tunnel();
         let tunnel = store.tunnel(tunnel_id).cloned().ok_or_else(|| CommandError::Other { message: "Tunnel not found".into() })?;
         if store.settings.last_tunnel_id.as_deref() != Some(tunnel_id) {
             store.settings.last_tunnel_id = Some(tunnel_id.to_string());
@@ -243,7 +248,8 @@ pub(crate) fn toggle_from_tray(app: &AppHandle) {
             }
             Some(_) => {
                 let target = {
-                    let store = state.store.lock().unwrap();
+                    let mut store = state.store.lock().unwrap();
+                    store.sync_last_tunnel();
                     store
                         .settings
                         .last_tunnel_id

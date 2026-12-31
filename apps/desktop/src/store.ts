@@ -404,7 +404,11 @@ function applyStatus(service: ServiceStatus) {
             },
           ].slice(-HISTORY)
         : s.history;
-    return { service, history };
+    // Also changes outside the app: `splitwire connect` in a terminal.
+    const lastTunnelId = engine?.tunnelId ?? s.settings?.lastTunnelId;
+    const settings =
+      s.settings && lastTunnelId && s.settings.lastTunnelId !== lastTunnelId ? { ...s.settings, lastTunnelId } : s.settings;
+    return { service, history, settings };
   });
   syncConnectionsPolling(engine?.state === "connected");
 }
