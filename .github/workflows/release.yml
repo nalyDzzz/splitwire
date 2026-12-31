@@ -2,7 +2,8 @@ name: Release
 
 # Push a tag like v0.2.0 (see CONTRIBUTING.md, "Releasing") to build the
 # Windows installer and the Arch Linux package, and publish both as a GitHub
-# release, with the latest.json the in-app updater reads.
+# release, with the latest.json the in-app updater reads and the package list
+# pacman reads.
 on:
   push:
     tags: ["v*"]
@@ -16,8 +17,31 @@ jobs:
       contents: read
     uses: ./.github/workflows/arch-package.yml
 
-  release:
+  # The signed package list that install.sh points pacman at.
+  pacman-repository:
     needs: arch-package
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: arch-package
+          path: arch-package
+      - name: Sign the package and list it
+        env:
+          PACMAN_SIGNING_KEY: ${{ secrets.PACMAN_SIGNING_KEY }}
+        run: packaging/arch/repository.sh arch-package/*.pkg.tar.zst pacman-repository
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pacman-repository
+          path: pacman-repository/*
+          if-no-files-found: error
+
+  release:
+    needs: [arch-package, pacman-repository]
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -64,6 +88,10 @@ jobs:
         with:
           name: arch-package
           path: arch-package
+      - uses: actions/download-artifact@v8
+        with:
+          name: pacman-repository
+          path: pacman-repository
 
       - name: Stage the downloads
         shell: bash
@@ -110,9 +138,10 @@ jobs:
             --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \
             --notes-file changes.md \
             --out release/latest.json
-          # latest.json carries the signature. Published under this name, pacman
-          # takes it for a PGP signature and refuses the package.
+          # latest.json carries the updater's signature. Under this name, pacman
+          # expects its own kind, which is in pacman-repository.
           rm "release/$PACKAGE.sig"
+          cp pacman-repository/* release/
           { cat .github/release-notes.md; echo; cat changes.md; } > body.md
 
       - name: Checksums

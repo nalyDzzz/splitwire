@@ -58,16 +58,19 @@ Requires Windows 10 or 11 (x64).
 
 ### Omarchy and Arch Linux
 
-1. Download `splitwire-<version>-1-x86_64.pkg.tar.zst` from the [latest release](https://github.com/nalyDzzz/splitwire/releases/latest).
-2. Install it:
+1. Run this in a terminal:
 
    ```sh
-   sudo pacman -U ~/Downloads/splitwire-*.pkg.tar.zst
+   curl -fsSL https://raw.githubusercontent.com/nalyDzzz/splitwire/main/install.sh | bash
    ```
 
-3. Open Splitwire and choose **Turn on the service**. You'll be asked for your password once.
+2. Open Splitwire and choose **Turn on the service**. You'll be asked for your password.
 
-Splitwire then updates itself like it does on Windows: it downloads and verifies the new package, and pacman installs it after you enter your password. To remove it, run `sudo pacman -R splitwire`.
+[The script](install.sh) adds Splitwire's signed package repository to pacman and installs it from there, so new versions arrive with your normal system updates. If you installed Splitwire from a downloaded package, run it to switch.
+
+To remove Splitwire, run `sudo pacman -R splitwire`, then delete the `[splitwire]` section from `/etc/pacman.conf`.
+
+**Without adding a repository:** download `splitwire-<version>-1-x86_64.pkg.tar.zst` from the [latest release](https://github.com/nalyDzzz/splitwire/releases/latest) and install it with `sudo pacman -U ~/Downloads/splitwire-*.pkg.tar.zst`. Splitwire then updates itself like it does on Windows: it downloads and verifies the new package, and pacman installs it after you enter your password.
 
 <p align="center">
   <img src="docs/screenshots/omarchy-tokyo-night.png" width="49%" alt="Splitwire in Omarchy's Tokyo Night theme" />
@@ -168,6 +171,7 @@ The bundled sing-box engine runs locally, and its control API only listens on yo
 
 - **Built from source.** Every release installer and package is built by [GitHub Actions](.github/workflows/release.yml) from this repository's source, with a pinned, checksum-verified sing-box.
 - **Not Authenticode-signed yet.** The Windows installers have no Windows publisher signature, so SmartScreen warns.
+- **Signed packages.** The pacman repository's packages and package list are signed with the project's PGP key, `982A ECCC 111C C226 1848 5E1F 33ED B104 DADD 0592`.
 - **Signed updates.** In-app updates are signed with the project's update key and verified against the public key built into the app. Each signature is bound to its version, so a tampered or replayed release is refused.
 - **Team:** [@nalyDzzz](https://github.com/nalyDzzz) is the committer, reviewer and release approver.
 
