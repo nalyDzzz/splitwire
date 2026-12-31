@@ -241,33 +241,6 @@ fn route_rules(tunnel: &Tunnel, opts: &EngineOptions, domains: &[String], bypass
     // Refusing straight away (TCP reset / ICMP unreachable) makes apps fall
     // back to IPv4 at once, instead of waiting on a connection that can't work.
     let reject_ipv6 = json!({ "ip_version": 6, "action": "reject" });
-    let mut rules = Vec::new();
-    if !opts.hijack_dns.is_empty() {
-        let servers: Vec<IpNet> = opts.hijack_dns.iter().map(|ip| IpNet::from(*ip)).collect();
-        rules.push(json!({ "ip_cidr": nets(&servers), "port": 53, "action": "hijack-dns" }));
-    }
-    rules.push(
-        // Only client-first protocols, so server-first ones (MySQL, SSH...)
-        // aren't delayed waiting for the sniffer. The name it finds (TLS
-        // server name, HTTP host) is shown in the connection list, and
-        // matches tunnel domains more reliably than a DNS answer can: a
-        // shared IP maps back to whichever name was looked up last.
-        json!({ "port": [80, 443], "action": "sniff", "sniffer": ["http", "tls", "quic"] }),
-    );
-    if !host_ipv6 && !tunnel.has_ipv6_address() {
-        // Nothing can carry IPv6.
-        rules.push(reject_ipv6.clone());
-    }
-
-    if !routing.bypass_apps.is_empty() {
-        rules.push(json!({ "process_path_regex": regexes(&routing.bypass_apps), "outbound": DIRECT_TAG }));
-    }
-    if !bypass.is_empty() {
-        // These normally never reach the adapter (see above),
-        // but anything that still does, such as an app bound to the adapter's
-        // address, must not end up in the tunnel.
-        rules.push(json!({ "ip_cidr": nets(bypass), "outbound": DIRECT_TAG }));
-    }
     let scopes = match routing.app_mode {
         // Every app is in scope already, so domains add nothing.
         AppMode::All => vec![Scope::AllApps],
@@ -282,6 +255,47 @@ fn route_rules(tunnel: &Tunnel, opts: &EngineOptions, domains: &[String], bypass
             scopes
         }
     };
+    let mut rules = Vec::new();
+    if !opts.hijack_dns.is_empty() {
+        let servers: Vec<IpNet> = opts.hijack_dns.iter().map(|ip| IpNet::from(*ip)).collect();
+        rules.push(json!({ "ip_cidr": nets(&servers), "port": 53, "action": "hijack-dns" }));
+    }
+    // Before sniffing: to read a name, the engine has to accept the connection,
+    // and an app that got through never tries IPv4.
+    if !host_ipv6 && !tunnel.has_ipv6_address() {
+        // Nothing can carry IPv6.
+        rules.push(reject_ipv6.clone());
+    } else {
+        let refused: Vec<Value> = scopes.iter().filter_map(|scope| refuse_ipv6(tunnel, scope)).collect();
+        if !refused.is_empty() {
+            // What goes direct still does.
+            if !routing.bypass_apps.is_empty() {
+                rules.push(json!({ "ip_version": 6, "process_path_regex": regexes(&routing.bypass_apps), "outbound": DIRECT_TAG }));
+            }
+            let bypass_v6: Vec<IpNet> = bypass.iter().filter(|net| net.addr().is_ipv6()).copied().collect();
+            if !bypass_v6.is_empty() {
+                rules.push(json!({ "ip_cidr": nets(&bypass_v6), "outbound": DIRECT_TAG }));
+            }
+            rules.extend(refused);
+        }
+    }
+    rules.push(
+        // Only client-first protocols, so server-first ones (MySQL, SSH...)
+        // aren't delayed waiting for the sniffer. The name it finds (TLS
+        // server name, HTTP host) is shown in the connection list, and
+        // matches tunnel domains more reliably than a DNS answer can: a
+        // shared IP maps back to whichever name was looked up last.
+        json!({ "port": [80, 443], "action": "sniff", "sniffer": ["http", "tls", "quic"] }),
+    );
+    if !routing.bypass_apps.is_empty() {
+        rules.push(json!({ "process_path_regex": regexes(&routing.bypass_apps), "outbound": DIRECT_TAG }));
+    }
+    if !bypass.is_empty() {
+        // These normally never reach the adapter (see above),
+        // but anything that still does, such as an app bound to the adapter's
+        // address, must not end up in the tunnel.
+        rules.push(json!({ "ip_cidr": nets(bypass), "outbound": DIRECT_TAG }));
+    }
     for scope in &scopes {
         rules.extend(tunnel_rules(tunnel, scope, to_tunnel));
     }
@@ -303,44 +317,46 @@ enum Scope {
 
 /// Rules that pick in-scope traffic and send it where `to_tunnel` says.
 fn tunnel_rules(tunnel: &Tunnel, scope: &Scope, to_tunnel: &Value) -> Vec<Value> {
-    let scoped = |destination: Value, action: &Value| {
-        let mut rule = match scope {
-            Scope::AllApps => destination,
-            Scope::Apps(regexes) => {
-                let mut rule = destination;
-                rule["process_path_regex"] = json!(regexes);
-                rule
-            }
-            // In one rule, sing-box ORs a domain with an IP range. Both
-            // must hold: a domain whose address is outside the allowed IPs
-            // can't go through the tunnel.
-            Scope::Domains(domains) => json!({
-                "type": "logical",
-                "mode": "and",
-                "rules": [{ "domain_suffix": domains }, destination],
-            }),
-        };
-        for (key, value) in action.as_object().into_iter().flatten() {
-            rule[key] = value.clone();
-        }
-        rule
-    };
-
-    let mut rules = Vec::new();
-    let (v4, v6): (Vec<IpNet>, Vec<IpNet>) =
-        tunnel.peer.allowed_ips.iter().partition(|net| matches!(net, IpNet::V4(_)));
-    let mut tunneled = v4;
-    if tunnel.has_ipv6_address() {
-        tunneled.extend(v6);
-    } else if !v6.is_empty() {
-        // The tunnel can't carry IPv6, but this traffic is meant to be inside
-        // it. Refuse IPv6 so it falls back to IPv4 instead of leaking outside.
-        rules.push(scoped(json!({ "ip_cidr": nets(&v6) }), &json!({ "action": "reject" })));
-    }
+    // Again, for domains that only sniffing could tell.
+    let mut rules: Vec<Value> = refuse_ipv6(tunnel, scope).into_iter().collect();
+    let tunneled: Vec<IpNet> =
+        tunnel.peer.allowed_ips.iter().filter(|net| net.addr().is_ipv4() || tunnel.has_ipv6_address()).copied().collect();
     if !tunneled.is_empty() {
-        rules.push(scoped(json!({ "ip_cidr": nets(&tunneled) }), to_tunnel));
+        rules.push(scoped(scope, &tunneled, to_tunnel));
     }
     rules
+}
+
+/// When the tunnel can't carry IPv6 but this traffic is meant to be inside it:
+/// refuses IPv6, so it falls back to IPv4 instead of leaking outside.
+fn refuse_ipv6(tunnel: &Tunnel, scope: &Scope) -> Option<Value> {
+    let v6: Vec<IpNet> = tunnel.peer.allowed_ips.iter().filter(|net| net.addr().is_ipv6()).copied().collect();
+    (!tunnel.has_ipv6_address() && !v6.is_empty()).then(|| scoped(scope, &v6, &json!({ "action": "reject" })))
+}
+
+/// `action` for the scope's connections to `destinations`.
+fn scoped(scope: &Scope, destinations: &[IpNet], action: &Value) -> Value {
+    let destination = json!({ "ip_cidr": nets(destinations) });
+    let mut rule = match scope {
+        Scope::AllApps => destination,
+        Scope::Apps(regexes) => {
+            let mut rule = destination;
+            rule["process_path_regex"] = json!(regexes);
+            rule
+        }
+        // In one rule, sing-box ORs a domain with an IP range. Both
+        // must hold: a domain whose address is outside the allowed IPs
+        // can't go through the tunnel.
+        Scope::Domains(domains) => json!({
+            "type": "logical",
+            "mode": "and",
+            "rules": [{ "domain_suffix": domains }, destination],
+        }),
+    };
+    for (key, value) in action.as_object().into_iter().flatten() {
+        rule[key] = value.clone();
+    }
+    rule
 }
 
 fn nets(nets: &[IpNet]) -> Vec<String> {
@@ -396,6 +412,12 @@ mod tests {
         }
     }
 
+    /// The route rules before the one that sniffs, and from it on.
+    fn around_sniffing(config: &Value) -> (&[Value], &[Value]) {
+        let rules = config["route"]["rules"].as_array().unwrap();
+        rules.split_at(rules.iter().position(|rule| rule["action"] == "sniff").unwrap())
+    }
+
     #[test]
     fn linux_matches_linux_paths_and_can_hijack_plain_dns() {
         let routing = Routing { apps: vec![AppRule::name("node")], ..Routing::default() };
@@ -423,7 +445,7 @@ mod tests {
         assert_eq!(config["inbounds"][0]["stack"], "gvisor");
         assert_eq!(config["inbounds"][0]["address"], json!([TUN_ADDRESS_V4, TUN_ADDRESS_V6]));
         assert_eq!(config["dns"]["strategy"], "ipv4_only");
-        assert_eq!(config["route"]["rules"][1], reject_v6);
+        assert_eq!(around_sniffing(&config).0, std::slice::from_ref(&reject_v6));
 
         // IPv6-capable host: nothing changes.
         let config = build_config(&v4_tunnel, &opts()).unwrap();
@@ -453,7 +475,15 @@ mod tests {
             kill_switch: false,
         };
         let config = build_config(&tunnel(routing, &["10.8.0.2/24"]), &opts()).unwrap();
-        let rules = config["route"]["rules"].as_array().unwrap();
+        let (first, rules) = around_sniffing(&config);
+
+        // IPv6 is refused before the engine accepts the connection to read
+        // a name from it, except from a bypassed app.
+        assert_eq!(first.len(), 2);
+        assert_eq!((&first[0]["outbound"], &first[0]["ip_version"]), (&json!(DIRECT_TAG), &json!(6)));
+        assert_eq!(first[0]["process_path_regex"][0], r"(?i)(?:^|\\)chrome\.exe$");
+        assert_eq!((&first[1]["action"], &first[1]["ip_cidr"]), (&json!("reject"), &json!(["::/0"])));
+        assert_eq!(first[1]["process_path_regex"][0], r"(?i)(?:^|\\)node\.exe$");
 
         assert_eq!(rules[1]["outbound"], DIRECT_TAG);
         assert_eq!(rules[1]["process_path_regex"][0], r"(?i)(?:^|\\)chrome\.exe$");
@@ -512,7 +542,7 @@ mod tests {
         // They go direct before anything can pick the tunnel. Only by
         // address: a name (TLS server name, HTTP host) is whatever the app
         // says it is, so matching it would let any app out of the tunnel.
-        let rules = config["route"]["rules"].as_array().unwrap();
+        let (_, rules) = around_sniffing(&config);
         assert_eq!(rules[1], json!({ "ip_cidr": excluded, "outbound": DIRECT_TAG }));
         assert!(!config.to_string().contains("home.example.net"));
         assert_eq!(rules.last().unwrap()["outbound"], TUNNEL_TAG);
@@ -636,8 +666,10 @@ mod tests {
     #[test]
     fn domains_use_the_tunnel_for_every_app() {
         let config = build_config(&tunnel(domain_routing(), &["10.8.0.2/24"]), &opts()).unwrap();
-        let rules = config["route"]["rules"].as_array().unwrap();
+        let (first, rules) = around_sniffing(&config);
         let domains = json!(["corp.example.com", "lan"]);
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[2], rules[4]);
 
         // Bypassed apps still win: they come first.
         assert_eq!(rules[1]["process_path_regex"][0], r"(?i)(?:^|\\)chrome\.exe$");

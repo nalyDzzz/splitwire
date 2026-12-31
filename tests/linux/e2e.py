@@ -78,11 +78,11 @@ def status():
     return request({"type": "getStatus"})["status"]
 
 
-def connect(**routing):
+def connect(addresses=("10.99.0.2/24", "fd99::2/64"), **routing):
     tunnel = {
         "id": "e2e",
         "name": "e2e",
-        "interface": {"privateKey": KEYS["client"], "addresses": ["10.99.0.2/24", "fd99::2/64"], "dns": ["10.99.0.1"]},
+        "interface": {"privateKey": KEYS["client"], "addresses": addresses, "dns": ["10.99.0.1"]},
         "peer": {"publicKey": KEYS["server_pub"], "endpoint": "vpn.test:51820", "allowedIps": ["0.0.0.0/0", "::/0"], "persistentKeepalive": 5},
         "routing": {"appMode": "selected", **routing},
     }
@@ -170,8 +170,8 @@ def setup():
     spawn(f"python3 {WORK}/web.py 8088")
     # The same names mean different things on each side, to tell who answered.
     dns = isp + f"{WORK}/dnsmasq --keep-in-foreground --conf-file=/dev/null --no-resolv --no-hosts --bind-interfaces "
-    spawn(dns + f"--listen-address=10.200.0.1 --except-interface=lo --address=/vpn.test/{VPN} --address=/who.test/192.0.2.1 --address=/corp.test/192.0.2.1 --address=/web.test/{WEB}")
-    spawn(dns + f"--listen-address=10.99.0.1 --except-interface=lo --address=/who.test/192.0.2.99 --address=/corp.test/{WEB}")
+    spawn(dns + f"--listen-address=10.200.0.1 --except-interface=lo --address=/vpn.test/{VPN} --address=/who.test/192.0.2.1 --address=/corp.test/192.0.2.1 --address=/web.test/{WEB} --address=/both.test/{WEB} --address=/both.test/{WEB6}")
+    spawn(dns + f"--listen-address=10.99.0.1 --except-interface=lo --address=/who.test/192.0.2.99 --address=/corp.test/{WEB} --address=/both.test/{WEB} --address=/both.test/{WEB6}")
     # Linked first: resolved would use the DNS servers of a file it doesn't own.
     sh("ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf; systemctl restart systemd-resolved")
     sh("resolvectl dns eth-isp 10.200.0.1; resolvectl default-route eth-isp yes")
@@ -224,6 +224,19 @@ def test_all_apps_and_bypass():
     check("... leaving other destinations alone", seen_as("otherapp", WEB6), TUNNEL6)
     connect(appMode="all", bypassHosts=["web.test"])
     check("a direct destination by hostname", seen_as("otherapp"), DIRECT)
+
+
+def test_tunnel_without_ipv6():
+    connect(addresses=["10.99.0.2/24"], appMode="all", bypassApps=[name("bypassapp")], dnsMode="tunnel")
+    # Refused, not accepted and then closed: apps only try IPv4 after the first.
+    check("IPv6 is refused at once", seen_as("otherapp", WEB6), lambda r: "Could not connect" in r or "refused" in r)
+    check("a site with both falls back to IPv4", seen_as("otherapp", "both.test"), TUNNEL)
+    check("a bypassed app keeps IPv6", seen_as("bypassapp", WEB6), DIRECT6)
+    connect(addresses=["10.99.0.2/24"], apps=[name("vpnapp")])
+    check("a selected app falls back to IPv4", seen_as("vpnapp", "both.test"), TUNNEL)
+    check("other apps keep IPv6", seen_as("otherapp", WEB6), DIRECT6)
+    connect(addresses=["10.99.0.2/24"], domains=["both.test"])
+    check("a tunnel domain falls back to IPv4", seen_as("otherapp", "both.test"), TUNNEL)
 
 
 def local_network():

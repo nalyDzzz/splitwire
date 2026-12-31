@@ -71,7 +71,7 @@ jobs:
       fail-fast: false
       matrix:
         tests:
-          - apps all_apps_and_bypass local_network domains
+          - apps all_apps_and_bypass tunnel_without_ipv6 local_network domains
           - disconnect recovery kill_switch crash access
     steps:
       - uses: actions/checkout@v7
