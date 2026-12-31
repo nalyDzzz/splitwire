@@ -542,9 +542,10 @@ impl Core {
             None
         } else {
             let nets = singbox::bypass_nets(tunnel, bypass_addresses);
-            os::DirectRoutes::add(&nets, &options.hijack_dns)
-                .inspect_err(|error| self.logs.warn(format!("Direct destinations go through the adapter: {error:#}")))
-                .ok()
+            let port = tunnel.endpoint().map_err(|e| anyhow!(e))?.port;
+            let server = peer_address.map(|address| SocketAddr::new(address, port));
+            let routes = os::DirectRoutes::add(server, &nets, &options.hijack_dns).context("couldn't set up routing")?;
+            Some(routes)
         };
         #[cfg(target_os = "linux")]
         let net = if cfg!(test) || !tunnel.routing.kill_switch {

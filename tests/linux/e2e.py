@@ -8,7 +8,7 @@ runs it in a container.
 
 It builds a tiny internet in a network namespace: a "web" server at
 203.0.113.80 that answers with the address it was called from, a WireGuard
-server, a DNS server on the normal network, and one inside the tunnel. An app
+server (at an address beyond the local network, like a real one), a DNS server on the normal network, and one inside the tunnel. An app
 that uses the tunnel is seen as 10.99.0.2; one that goes direct, as 10.200.0.2.
 """
 
@@ -26,6 +26,7 @@ import time
 SOCKET = "/run/splitwire/service.sock"
 WORK = "/opt/splitwire-e2e"
 WEB, WEB6 = "203.0.113.80", "2001:db8:1::80"
+VPN = "203.0.113.51"
 TUNNEL, DIRECT = "10.99.0.2", "10.200.0.2"
 TUNNEL6, DIRECT6 = "fd99::2", "2001:db8:200::2"
 UNIT = "splitwire.service"
@@ -140,7 +141,7 @@ def setup():
     sh("ip addr add 10.200.0.2/24 dev eth-isp; ip -6 addr add 2001:db8:200::2/64 dev eth-isp nodad; ip link set eth-isp up")
     isp = "ip netns exec isp "
     sh(isp + "sh -ec 'ip link set lo up; ip addr add 10.200.0.1/24 dev uplink; ip -6 addr add 2001:db8:200::1/64 dev uplink nodad; ip link set uplink up; "
-       f"ip addr add {WEB}/32 dev lo; ip -6 addr add {WEB6}/128 dev lo'")
+       f"ip addr add {WEB}/32 dev lo; ip addr add {VPN}/32 dev lo; ip -6 addr add {WEB6}/128 dev lo'")
     sh(isp + f"sh -ec 'ip link add wg0 type wireguard; {WORK}/wg set wg0 listen-port 51820 private-key {WORK}/server.key "
        f"peer {KEYS['client_pub']} allowed-ips 10.99.0.2/32,fd99::2/128; "
        "ip addr add 10.99.0.1/24 dev wg0; ip -6 addr add fd99::1/64 dev wg0 nodad; ip link set wg0 up'")
@@ -169,7 +170,7 @@ def setup():
     spawn(f"python3 {WORK}/web.py 8088")
     # The same names mean different things on each side, to tell who answered.
     dns = isp + f"{WORK}/dnsmasq --keep-in-foreground --conf-file=/dev/null --no-resolv --no-hosts --bind-interfaces "
-    spawn(dns + f"--listen-address=10.200.0.1 --except-interface=lo --address=/vpn.test/10.200.0.1 --address=/who.test/192.0.2.1 --address=/corp.test/192.0.2.1 --address=/web.test/{WEB}")
+    spawn(dns + f"--listen-address=10.200.0.1 --except-interface=lo --address=/vpn.test/{VPN} --address=/who.test/192.0.2.1 --address=/corp.test/192.0.2.1 --address=/web.test/{WEB}")
     spawn(dns + f"--listen-address=10.99.0.1 --except-interface=lo --address=/who.test/192.0.2.99 --address=/corp.test/{WEB}")
     # Linked first: resolved would use the DNS servers of a file it doesn't own.
     sh("ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf; systemctl restart systemd-resolved")
@@ -215,6 +216,7 @@ def test_apps():
 def test_all_apps_and_bypass():
     connect(appMode="all", bypassApps=[name("bypassapp")], dnsMode="tunnel")
     check("every app uses the tunnel", seen_as("otherapp"), TUNNEL)
+    check("... even to other services on the VPN server", seen_as("otherapp", VPN), TUNNEL)
     check("a bypassed app goes direct", seen_as("bypassapp"), DIRECT)
     check("lookups go through the tunnel", lookup("who.test"), "192.0.2.99")
     connect(appMode="all", bypassIps=[f"{WEB}/32"])

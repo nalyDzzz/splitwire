@@ -1,7 +1,7 @@
 //! Small safe wrappers over what the service needs from Linux.
 
 use std::ffi::{c_char, c_int, c_uint};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -196,17 +196,20 @@ const RULE_PROTOCOL: u8 = 157;
 const ENGINE_RULES: u16 = 9000;
 
 /// Routing rules that send destinations out the normal connection, past the
-/// adapter. Removed when dropped. If a crash leaves them behind they do no
-/// harm: they only say what happens without an adapter anyway.
+/// adapter: the tunnel's own packets to its server, which would otherwise go
+/// back into the adapter for good, and Direct destinations. Removed when
+/// dropped. If a crash leaves them behind they do no harm: they only say what
+/// happens without an adapter anyway.
 pub struct DirectRoutes(());
 
 impl DirectRoutes {
     /// Lookups to `dns_servers` still go to the adapter, so the engine can
     /// answer them even when the server's network goes direct.
-    pub fn add(nets: &[IpNet], dns_servers: &[IpAddr]) -> anyhow::Result<Self> {
+    pub fn add(server: Option<SocketAddr>, nets: &[IpNet], dns_servers: &[IpAddr]) -> anyhow::Result<Self> {
         Self::clear();
         let routes = Self(());
-        for (family, commands) in [("-4", direct_rules(nets, dns_servers, false)), ("-6", direct_rules(nets, dns_servers, true))] {
+        for (family, ipv6) in [("-4", false), ("-6", true)] {
+            let commands = direct_rules(server, nets, dns_servers, ipv6);
             if !commands.is_empty() {
                 ip(&[family, "-batch", "-"], &commands)?;
             }
@@ -267,12 +270,18 @@ impl KillSwitchNet {
     }
 }
 
-fn direct_rules(nets: &[IpNet], dns_servers: &[IpAddr], ipv6: bool) -> String {
+fn direct_rules(server: Option<SocketAddr>, nets: &[IpNet], dns_servers: &[IpAddr], ipv6: bool) -> String {
     use std::fmt::Write;
     let nets: Vec<&IpNet> = nets.iter().filter(|net| net.addr().is_ipv6() == ipv6).collect();
     let mut out = String::new();
     for server in dns_servers.iter().filter(|server| nets.iter().any(|net| net.contains(*server))) {
         let _ = writeln!(out, "rule add to {server} dport 53 goto {ENGINE_RULES} pref {} protocol {RULE_PROTOCOL}", ENGINE_RULES - 2);
+    }
+    // Only WireGuard's port: whatever else runs on the server may be meant for
+    // the tunnel.
+    if let Some(server) = server.filter(|server| server.is_ipv6() == ipv6) {
+        let (ip, port) = (server.ip(), server.port());
+        let _ = writeln!(out, "rule add to {ip} ipproto udp dport {port} lookup main pref {} protocol {RULE_PROTOCOL}", ENGINE_RULES - 1);
     }
     for net in nets {
         let _ = writeln!(out, "rule add to {net} lookup main pref {} protocol {RULE_PROTOCOL}", ENGINE_RULES - 1);
@@ -389,12 +398,27 @@ mod tests {
         let nets = ["192.168.0.0/16".parse().unwrap(), "2001:db8::/32".parse().unwrap()];
         let servers = ["192.168.1.1".parse().unwrap(), "9.9.9.9".parse().unwrap()];
         assert_eq!(
-            direct_rules(&nets, &servers, false),
+            direct_rules(None, &nets, &servers, false),
             "rule add to 192.168.1.1 dport 53 goto 9000 pref 8998 protocol 157\n\
              rule add to 192.168.0.0/16 lookup main pref 8999 protocol 157\n"
         );
-        assert_eq!(direct_rules(&nets, &servers, true), "rule add to 2001:db8::/32 lookup main pref 8999 protocol 157\n");
-        assert_eq!(direct_rules(&nets[..1], &servers, true), "");
+        assert_eq!(direct_rules(None, &nets, &servers, true), "rule add to 2001:db8::/32 lookup main pref 8999 protocol 157\n");
+        assert_eq!(direct_rules(None, &nets[..1], &servers, true), "");
+    }
+
+    #[test]
+    fn the_tunnels_own_packets_skip_the_adapter() {
+        let v4 = Some("203.0.113.10:51820".parse().unwrap());
+        assert_eq!(
+            direct_rules(v4, &[], &[], false),
+            "rule add to 203.0.113.10 ipproto udp dport 51820 lookup main pref 8999 protocol 157\n"
+        );
+        assert_eq!(direct_rules(v4, &[], &[], true), "");
+        let v6 = Some("[2001:db8::1]:51820".parse().unwrap());
+        assert_eq!(
+            direct_rules(v6, &[], &[], true),
+            "rule add to 2001:db8::1 ipproto udp dport 51820 lookup main pref 8999 protocol 157\n"
+        );
     }
 
     #[test]
