@@ -37,7 +37,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
         size === "md" && "h-8 px-3 text-sm",
         size === "lg" && "h-10 px-5 text-base",
         variant === "primary" &&
-          "bg-lamp font-semibold text-sunk shadow-[0_0_0_1px_rgba(255,174,52,.4),0_6px_24px_-8px_rgba(255,174,52,.55)] hover:bg-lamp-2",
+          "bg-lamp font-semibold text-on-lamp shadow-[0_0_0_1px_color-mix(in_srgb,var(--color-lamp)_40%,transparent),0_6px_24px_-8px_color-mix(in_srgb,var(--color-lamp)_55%,transparent)] hover:bg-lamp-2",
         variant === "secondary" && "border border-rule-2 bg-plate-2 text-ink hover:border-ink-4 hover:bg-plate-3",
         variant === "outline" && "border border-rule-2 text-ink hover:border-ink-3 hover:bg-plate-2",
         variant === "ghost" && "text-ink-2 hover:bg-plate-2 hover:text-ink",
@@ -101,7 +101,7 @@ export function Switch({
       <span
         className={clsx(
           "absolute size-[14px] rounded-full transition-all duration-200 ease-(--ease-snap)",
-          checked ? "left-[19px] bg-lamp shadow-[0_0_10px_rgba(255,174,52,.7)]" : "left-[3px] bg-ink-3",
+          checked ? "left-[19px] bg-lamp shadow-[0_0_10px_color-mix(in_srgb,var(--color-lamp)_70%,transparent)]" : "left-[3px] bg-ink-3",
         )}
       />
     </button>
@@ -166,7 +166,7 @@ export const TextInput = forwardRef<
       autoComplete="off"
       className={clsx(
         "h-8 w-full rounded-lg border bg-sunk px-2.5 text-sm text-ink transition-colors outline-none",
-        "focus:border-lamp/60 focus:shadow-[0_0_0_3px_rgba(255,174,52,.12)]",
+        "focus:border-lamp/60 focus:shadow-[0_0_0_3px_color-mix(in_srgb,var(--color-lamp)_12%,transparent)]",
         invalid ? "border-signal/60" : "border-rule hover:border-rule-2",
         mono && "font-mono text-xs",
         className,
@@ -251,7 +251,7 @@ export function Modal({
             role="dialog"
             aria-modal="true"
             aria-label={title}
-            className="relative flex max-h-full w-full flex-col overflow-hidden rounded-2xl border border-rule-2 bg-plate shadow-[0_30px_80px_-20px_rgba(0,0,0,.8)]"
+            className="relative flex max-h-full w-full flex-col overflow-hidden rounded-2xl border border-rule-2 bg-plate shadow-[0_30px_80px_-20px_var(--color-shade)]"
             style={{ maxWidth: width }}
             initial={{ opacity: 0, y: 10, scale: 0.98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -295,10 +295,10 @@ export function Lamp({
       aria-hidden
       className={clsx(
         "inline-block size-2 shrink-0 rounded-full",
-        tone === "lamp" && "bg-lamp shadow-[0_0_8px_rgba(255,174,52,.85)]",
+        tone === "lamp" && "bg-lamp shadow-[0_0_8px_color-mix(in_srgb,var(--color-lamp)_85%,transparent)]",
         tone === "track" && "bg-track/80",
-        tone === "signal" && "bg-signal shadow-[0_0_8px_rgba(255,91,77,.8)]",
-        tone === "go" && "bg-go shadow-[0_0_8px_rgba(111,211,165,.6)]",
+        tone === "signal" && "bg-signal shadow-[0_0_8px_color-mix(in_srgb,var(--color-signal)_80%,transparent)]",
+        tone === "go" && "bg-go shadow-[0_0_8px_color-mix(in_srgb,var(--color-go)_60%,transparent)]",
         tone === "off" && "border border-ink-4 bg-transparent",
         pulse && "anim-lamp-pulse",
         className,

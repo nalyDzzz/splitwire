@@ -1,10 +1,14 @@
-//! Named pipe server: one JSON request and one JSON response per connection.
+//! Named pipe (Windows) or Unix socket (Linux) server: one JSON request and one JSON response per connection.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use splitwire_core::consts::{PIPE_NAME, PROTOCOL_VERSION};
+#[cfg(windows)]
+use splitwire_core::consts::PIPE_NAME;
+use splitwire_core::consts::PROTOCOL_VERSION;
+#[cfg(target_os = "linux")]
+use splitwire_core::consts::SOCKET_PATH;
 use splitwire_core::ipc::{self, Request, Response, MAX_MESSAGE_BYTES};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -41,19 +45,56 @@ pub async fn serve(engine: Arc<Engine>) -> anyhow::Result<()> {
         server = create(false).context("couldn't create the next pipe instance")?;
         let engine = engine.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle(client, &engine).await {
+            if let Err(error) = handle(client, &engine, true).await {
                 tracing::debug!("pipe client error: {error:#}");
             }
         });
     }
 }
 
-#[cfg(not(windows))]
-pub async fn serve(_engine: Arc<Engine>) -> anyhow::Result<()> {
-    anyhow::bail!("the Splitwire service only runs on Windows")
+#[cfg(target_os = "linux")]
+pub async fn serve(engine: Arc<Engine>) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::net::{UnixListener, UnixStream};
+
+    let path = std::path::Path::new(SOCKET_PATH);
+    if UnixStream::connect(path).await.is_ok() {
+        anyhow::bail!("another Splitwire service is already running (try `splitwire-service stop`)");
+    }
+    // Left behind by a service that was killed.
+    let _ = std::fs::remove_file(path);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {} (run this as root)", dir.display()))?;
+    }
+    let listener = UnixListener::bind(path).with_context(|| format!("couldn't listen on {SOCKET_PATH}"))?;
+    // Anyone may connect; the kernel says who they are, and that decides.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    tracing::info!("Listening on {SOCKET_PATH}");
+    crate::linux::notify_ready();
+
+    loop {
+        let client = match listener.accept().await {
+            Ok((client, _)) => client,
+            // Out of file descriptors, say. Don't take the tunnel down for it.
+            Err(error) => {
+                tracing::warn!("couldn't accept a connection: {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let allowed = client.peer_cred().is_ok_and(|peer| crate::linux::may_control(peer.uid()));
+            if let Err(error) = handle(client, &engine, allowed).await {
+                tracing::debug!("socket client error: {error:#}");
+            }
+        });
+    }
 }
 
-async fn handle<S>(stream: S, engine: &Engine) -> anyhow::Result<()>
+/// Callers that aren't `allowed` get an error, after their request is read:
+/// closing the connection with it unread could drop the reply.
+async fn handle<S>(stream: S, engine: &Engine, allowed: bool) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -65,6 +106,9 @@ where
         .context("timed out reading request")??;
 
     let response = match serde_json::from_str::<Request>(&line) {
+        _ if !allowed => {
+            Response::Error { message: "Only people logged in at this computer can use the Splitwire service".into() }
+        }
         Ok(request) => dispatch(request, engine).await,
         Err(error) => Response::Error { message: format!("Bad request: {error}") },
     };

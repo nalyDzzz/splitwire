@@ -4,7 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 
 import { errorMessage, api } from "@/lib/api";
 import { basename, plural } from "@/lib/format";
-import { KIND_LABEL, ruleHasError, ruleKey } from "@/lib/rules";
+import { isLinux } from "@/lib/platform";
+import { KIND_LABEL, ruleHasError, ruleKey, stripExe } from "@/lib/rules";
 import type { AppRule, AppRuleKind, ProcessInfo } from "@/lib/types";
 import { useSelectedTunnel, useStore } from "@/store";
 
@@ -143,7 +144,7 @@ export function AppPicker() {
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-2">
                     <span className="truncate text-[13px] font-medium text-ink">
-                      {p.description || p.name.replace(/\.exe$/i, "")}
+                      {p.description || stripExe(p.name)}
                     </span>
                     {p.instances > 1 && (
                       <span className="font-mono text-2xs text-ink-4">×{p.instances}</span>
@@ -198,18 +199,16 @@ export function AppPicker() {
   );
 }
 
-const PLACEHOLDER: Record<AppRuleKind, string> = {
-  name: "node.exe",
-  path: "C:\\Tools\\node\\node.exe",
-  folder: "C:\\Program Files\\JetBrains",
-  keyword: "docker",
-};
+const PLACEHOLDER: Record<AppRuleKind, string> = isLinux
+  ? { name: "node", path: "/opt/node/bin/node", folder: "/opt/jetbrains", keyword: "docker" }
+  : { name: "node.exe", path: "C:\\Tools\\node\\node.exe", folder: "C:\\Program Files\\JetBrains", keyword: "docker" };
 
+const EXE = isLinux ? "program" : "exe";
 const HELP: Record<AppRuleKind, string> = {
-  name: "Matches this exe wherever it's installed.",
+  name: `Matches this ${EXE} wherever it's installed.`,
   path: "Matches only this exact file.",
-  folder: "Matches every exe in this folder and its subfolders.",
-  keyword: "Matches any exe whose name contains this text.",
+  folder: `Matches every ${EXE} in this folder and its subfolders.`,
+  keyword: `Matches any ${EXE} whose name contains this text.`,
 };
 
 function ManualRule({ onAdd, onCancel }: { onAdd: (rule: AppRule) => void; onCancel: () => void }) {

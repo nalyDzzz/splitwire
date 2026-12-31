@@ -1,9 +1,10 @@
-//! Running the service installer with admin rights (shows a UAC prompt).
+//! Running the service installer with admin rights (shows a UAC prompt, or
+//! the desktop's polkit prompt on Linux).
 
 use std::path::Path;
 
 #[cfg(windows)]
-pub fn run_elevated(exe: &Path, args: &str) -> anyhow::Result<()> {
+pub fn run_elevated(exe: &Path, args: &[&str]) -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_OBJECT_0};
@@ -12,7 +13,7 @@ pub fn run_elevated(exe: &Path, args: &str) -> anyhow::Result<()> {
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     let file = HSTRING::from(exe.as_os_str());
-    let params = HSTRING::from(args);
+    let params = HSTRING::from(args.join(" "));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
@@ -44,7 +45,21 @@ pub fn run_elevated(exe: &Path, args: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
-pub fn run_elevated(_exe: &Path, _args: &str) -> anyhow::Result<()> {
-    anyhow::bail!("installing the service is only supported on Windows")
+#[cfg(unix)]
+pub fn run_elevated(exe: &Path, args: &[&str]) -> anyhow::Result<()> {
+    use anyhow::{bail, Context};
+
+    let output = std::process::Command::new("pkexec").arg(exe).args(args).output().context("couldn't run pkexec (is polkit installed?)")?;
+    match output.status.code() {
+        Some(0) => Ok(()),
+        // The prompt was dismissed.
+        Some(126) => bail!("The administrator prompt was cancelled"),
+        // Wrong password, or nothing on this desktop can show the prompt.
+        Some(127) => bail!("Permission wasn't given. You can also run this in a terminal: sudo {} {}", exe.display(), args.join(" ")),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let reason = stderr.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("no details");
+            bail!("{}", reason.trim().trim_start_matches("error: "))
+        }
+    }
 }

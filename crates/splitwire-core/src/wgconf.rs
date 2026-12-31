@@ -13,7 +13,8 @@ use ipnet::IpNet;
 use serde::Serialize;
 
 use crate::model::{
-    check_domain, normalize_domain, AppMode, AppRule, AppRuleKind, DnsMode, Interface, Peer, Routing, Tunnel,
+    check_domain, normalize_domain, AppMode, AppRule, AppRuleKind, DnsMode, Interface, Peer, Platform, Routing,
+    Tunnel,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,6 +60,10 @@ struct Draft {
 
 /// Parses a `.conf` file. `name` becomes the tunnel name (usually the file name).
 pub fn parse(text: &str, name: &str) -> Result<ImportedTunnel, ParseError> {
+    parse_on(Platform::current(), text, name)
+}
+
+fn parse_on(platform: Platform, text: &str, name: &str) -> Result<ImportedTunnel, ParseError> {
     let mut section = Section::None;
     let mut draft = Draft::default();
     let mut warnings = Vec::new();
@@ -98,11 +103,11 @@ pub fn parse(text: &str, name: &str) -> Result<ImportedTunnel, ParseError> {
         // Split-tunneling extensions may appear in either section.
         match key.as_str() {
             "allowedapps" => {
-                draft.allowed_apps.extend(list(value).map(app_rule_from_wiresock));
+                draft.allowed_apps.extend(app_rules(platform, value, &mut warnings));
                 continue;
             }
             "disallowedapps" => {
-                draft.disallowed_apps.extend(list(value).map(app_rule_from_wiresock));
+                draft.disallowed_apps.extend(app_rules(platform, value, &mut warnings));
                 continue;
             }
             "disallowedips" => {
@@ -190,7 +195,7 @@ pub fn parse(text: &str, name: &str) -> Result<ImportedTunnel, ParseError> {
             ));
         }
     }
-    // Windows resolves DNS for every app in one place, so tunnel DNS can only
+    // The system resolves DNS for every app in one place, so tunnel DNS can only
     // be all-or-nothing. Default to it when every app is tunneled anyway.
     let dns_mode = if !draft.dns.is_empty() && app_mode == AppMode::All {
         DnsMode::Tunnel
@@ -241,24 +246,63 @@ fn parse_net(value: &str) -> Result<IpNet, String> {
         .map_err(|_| format!("\"{value}\" isn't a valid IP address or CIDR range"))
 }
 
+fn app_rules(platform: Platform, value: &str, warnings: &mut Vec<String>) -> Vec<AppRule> {
+    list(value)
+        .filter_map(|item| {
+            let rule = match platform {
+                Platform::Windows => Some(app_rule_from_wiresock(item)),
+                Platform::Linux => app_rule_on_linux(item),
+            };
+            if rule.is_none() {
+                warnings.push(format!("\"{item}\" is a Windows folder and was skipped"));
+            }
+            rule
+        })
+        .collect()
+}
+
 /// WireSock lists apps by executable name without `.exe`, or by full path.
 fn app_rule_from_wiresock(value: &str) -> AppRule {
     let value = value.trim();
     if value.contains(['\\', '/']) {
-        let is_file = value.to_ascii_lowercase().ends_with(".exe");
+        let is_file = has_exe_suffix(value);
         AppRule {
             kind: if is_file { AppRuleKind::Path } else { AppRuleKind::Folder },
             value: value.to_string(),
             path_hint: is_file.then(|| value.to_string()),
         }
+    } else if has_exe_suffix(value) {
+        AppRule::name(value)
     } else {
-        let name = if value.to_ascii_lowercase().ends_with(".exe") {
-            value.to_string()
-        } else {
-            format!("{value}.exe")
-        };
-        AppRule::name(name)
+        AppRule::name(format!("{value}.exe"))
     }
+}
+
+/// The same lists on Linux, where executables have no suffix to tell files
+/// from folders. Exports only contain files, so a path is a file unless it
+/// ends in a slash. Lists from Windows keep the names of their apps; a folder
+/// there means nothing here (`None`).
+fn app_rule_on_linux(value: &str) -> Option<AppRule> {
+    let value = value.trim();
+    if value.starts_with('/') {
+        let is_folder = value.ends_with('/');
+        return Some(AppRule {
+            kind: if is_folder { AppRuleKind::Folder } else { AppRuleKind::Path },
+            value: value.to_string(),
+            path_hint: (!is_folder).then(|| value.to_string()),
+        });
+    }
+    let name = value.rsplit(['\\', '/']).next().unwrap_or(value);
+    let is_path = name != value;
+    if has_exe_suffix(name) {
+        Some(AppRule::name(&name[..name.len() - 4]))
+    } else {
+        (!is_path).then(|| AppRule::name(name))
+    }
+}
+
+fn has_exe_suffix(value: &str) -> bool {
+    value.to_ascii_lowercase().ends_with(".exe")
 }
 
 /// Writes a standard WireGuard `.conf`. With `include_app_rules`, also writes
@@ -302,7 +346,7 @@ pub fn to_conf(tunnel: &Tunnel, include_app_rules: bool) -> String {
                 .iter()
                 .filter(|r| matches!(r.kind, AppRuleKind::Name | AppRuleKind::Path))
                 .map(|r| match r.kind {
-                    AppRuleKind::Name if r.value.to_ascii_lowercase().ends_with(".exe") => {
+                    AppRuleKind::Name if has_exe_suffix(&r.value) => {
                         r.value[..r.value.len() - 4].to_string()
                     }
                     _ => r.value.clone(),
@@ -353,7 +397,7 @@ mod tests {
     fn imports_tunnlto_config() {
         let private = keys::generate_private_key();
         let public = keys::public_key(&keys::generate_private_key()).unwrap();
-        let imported = parse(&sample(&private, &public), "wg").unwrap();
+        let imported = parse_on(Platform::Windows, &sample(&private, &public), "wg").unwrap();
         let t = &imported.tunnel;
 
         assert_eq!(t.name, "wg");
@@ -384,7 +428,35 @@ mod tests {
         assert!(!warnings.contains("corp.example"), "{warnings}");
         assert!(warnings.contains("httpd.exe\" is in both"), "{warnings}");
         assert!(warnings.contains("PostUp"), "{warnings}");
-        assert!(t.validate().is_ok(), "{:?}", t.validate());
+        if cfg!(windows) {
+            assert!(t.validate().is_ok(), "{:?}", t.validate());
+        }
+    }
+
+    #[test]
+    fn imports_app_lists_on_linux() {
+        let private = keys::generate_private_key();
+        let public = keys::public_key(&keys::generate_private_key()).unwrap();
+        let text = sample(&private, &public).replace("go.exe,", r"go.exe, C:\Games, /opt/app/run, /opt/tools/,");
+        let imported = parse_on(Platform::Linux, &text, "wg").unwrap();
+        let apps: Vec<_> = imported.tunnel.routing.apps.iter().map(|a| (a.kind, a.value.as_str())).collect();
+        assert_eq!(
+            apps,
+            [
+                (AppRuleKind::Name, "webstorm64"),
+                (AppRuleKind::Name, "node"),
+                (AppRuleKind::Name, "Beekeeper Studio"),
+                (AppRuleKind::Name, "go"),
+                (AppRuleKind::Path, "/opt/app/run"),
+                (AppRuleKind::Folder, "/opt/tools/"),
+                (AppRuleKind::Name, "httpd"),
+            ]
+        );
+        let warnings = imported.warnings.join("\n");
+        assert!(warnings.contains(r"C:\Games"), "{warnings}");
+        if cfg!(target_os = "linux") {
+            assert!(imported.tunnel.validate().is_ok(), "{:?}", imported.tunnel.validate());
+        }
     }
 
     #[test]

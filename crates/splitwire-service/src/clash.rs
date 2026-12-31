@@ -78,7 +78,7 @@ fn parse_snapshot(body: &Value) -> Snapshot {
 fn parse_connection(item: &Value) -> Option<Connection> {
     let meta = &item["metadata"];
     let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
-    let process_path = text(&meta["processPath"]);
+    let process_path = text(&meta["processPath"]).map(program_path);
     let process_name = process_path
         .as_deref()
         .and_then(|p| p.rsplit(['\\', '/']).next())
@@ -112,9 +112,35 @@ fn parse_connection(item: &Value) -> Option<Connection> {
     })
 }
 
+/// On Linux, sing-box appends who runs the program, and the kernel marks one
+/// whose file was replaced while it runs: `/usr/bin/curl (deleted) (dylan)`.
+fn program_path(mut path: String) -> String {
+    if path.starts_with('/') {
+        if let Some(user) = path.strip_suffix(')').and_then(|p| p.rfind(" (")) {
+            path.truncate(user);
+        }
+        if let Some(end) = path.strip_suffix(" (deleted)").map(str::len) {
+            path.truncate(end);
+        }
+    }
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shows_only_the_program_on_linux() {
+        for (raw, path) in [
+            ("/usr/bin/curl (dylan)", "/usr/bin/curl"),
+            ("/usr/bin/curl (deleted) (dylan)", "/usr/bin/curl"),
+            ("/opt/My App (Beta)/app (1000)", "/opt/My App (Beta)/app"),
+            ("C:\\Tools (x86)\\a.exe", "C:\\Tools (x86)\\a.exe"),
+        ] {
+            assert_eq!(program_path(raw.into()), path);
+        }
+    }
 
     #[test]
     fn parses_clash_connections() {

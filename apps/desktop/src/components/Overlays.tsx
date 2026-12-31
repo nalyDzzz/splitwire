@@ -86,9 +86,9 @@ function Toasts() {
             transition={{ type: "spring", duration: 0.35, bounce: 0.15 }}
             role="status"
             className={clsx(
-              "pointer-events-auto flex max-w-full items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-sm shadow-[0_18px_40px_-12px_rgba(0,0,0,.8)]",
+              "pointer-events-auto flex max-w-full items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-sm shadow-[0_18px_40px_-12px_var(--color-shade)]",
               t.tone === "error"
-                ? "border-signal/35 bg-[#241312] text-[#ffc9c2]"
+                ? "border-signal/35 bg-signal-deep text-signal-2"
                 : "border-rule-2 bg-plate-2 text-ink",
             )}
           >

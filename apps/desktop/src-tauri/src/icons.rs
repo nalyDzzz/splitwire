@@ -1,10 +1,12 @@
-//! Executable icons as PNG data URLs, for the app picker and rule lists.
+//! App icons as data URLs, for the app picker and rule lists. Windows keeps
+//! them in the executable; on Linux they come from the icon theme.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use tauri::AppHandle;
 
 /// Pixel size to extract; rendered at 32 CSS px, so this stays crisp at 2x.
 const SIZE: u32 = 64;
@@ -13,15 +15,20 @@ const SIZE: u32 = 64;
 pub struct IconCache(Mutex<HashMap<String, Option<String>>>);
 
 impl IconCache {
-    pub fn get_many(&self, paths: &[String]) -> HashMap<String, Option<String>> {
+    pub fn get_many(&self, #[allow(unused)] app: &AppHandle, paths: &[String]) -> HashMap<String, Option<String>> {
+        #[cfg(target_os = "linux")]
+        let entries = crate::desktop_entries::Entries::load();
         let mut out = HashMap::with_capacity(paths.len());
         for path in paths {
-            let key = path.to_lowercase();
+            let key = if cfg!(windows) { path.to_lowercase() } else { path.clone() };
             if let Some(hit) = self.0.lock().unwrap().get(&key) {
                 out.insert(path.clone(), hit.clone());
                 continue;
             }
-            let icon = extract(path).map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png)));
+            #[cfg(windows)]
+            let icon = extract(path).map(|png| data_url("png", &png));
+            #[cfg(target_os = "linux")]
+            let icon = entries.find(path).and_then(|entry| from_theme(app, entry.icon.clone()?));
             self.0.lock().unwrap().insert(key, icon.clone());
             out.insert(path.clone(), icon);
         }
@@ -29,7 +36,41 @@ impl IconCache {
     }
 }
 
+fn data_url(kind: &str, bytes: &[u8]) -> String {
+    format!("data:image/{kind};base64,{}", STANDARD.encode(bytes))
+}
+
+/// The icon a `.desktop` file names, from the icon theme in use.
+#[cfg(target_os = "linux")]
+fn from_theme(app: &AppHandle, icon: String) -> Option<String> {
+    use gtk::prelude::IconThemeExt;
+
+    let file = if icon.starts_with('/') {
+        std::path::PathBuf::from(icon)
+    } else {
+        // GTK may only be used on the main thread.
+        let (send, receive) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            let found = gtk::IconTheme::default()
+                .and_then(|theme| theme.lookup_icon(&icon, SIZE as i32, gtk::IconLookupFlags::empty()))
+                .and_then(|info| info.filename());
+            let _ = send.send(found);
+        })
+        .ok()?;
+        receive.recv_timeout(std::time::Duration::from_secs(5)).ok()??
+    };
+    let kind = match file.extension()?.to_str()? {
+        "png" => "png",
+        "svg" => "svg+xml",
+        _ => return None,
+    };
+    // Some icons are huge drawings; those would slow every list down.
+    let size = std::fs::metadata(&file).ok()?.len();
+    (size <= 512 * 1024).then(|| std::fs::read(&file).ok())?.map(|bytes| data_url(kind, &bytes))
+}
+
 /// RGBA pixels to PNG bytes.
+#[cfg(windows)]
 fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
@@ -111,12 +152,6 @@ fn extract(path: &str) -> Option<Vec<u8>> {
         }
         encode_png(width, height, &bgra)
     }
-}
-
-#[cfg(not(windows))]
-fn extract(_path: &str) -> Option<Vec<u8>> {
-    let _ = encode_png;
-    None
 }
 
 #[cfg(all(test, windows))]

@@ -6,6 +6,7 @@ import { useState, type ReactNode } from "react";
 import { AppIcon } from "@/components/AppIcon";
 import { Button, Segmented, Switch } from "@/components/ui";
 import { plural } from "@/lib/format";
+import { isLinux } from "@/lib/platform";
 import {
   KIND_LABEL,
   conflictKeys,
@@ -240,7 +241,7 @@ export function RoutingEditor({ tunnel }: { tunnel: Tunnel }) {
 
       <Section
         title="DNS"
-        description="Windows looks up names for every app in one place, so this applies to all apps, not only tunneled ones."
+        description={`${isLinux ? "The system" : "Windows"} looks up names for every app in one place, so this applies to all apps, not only tunneled ones.`}
       >
         <div className="flex items-center justify-between gap-6 rounded-xl border border-rule bg-plate px-4 py-3">
           <div>
@@ -290,7 +291,7 @@ function Section({
                 aria-hidden
                 className={clsx(
                   "h-[3px] w-4 rounded-full",
-                  tone === "lamp" ? "bg-lamp shadow-[0_0_8px_rgba(255,174,52,.6)]" : "bg-track/70",
+                  tone === "lamp" ? "bg-lamp shadow-[0_0_8px_color-mix(in_srgb,var(--color-lamp)_60%,transparent)]" : "bg-track/70",
                 )}
               />
             )}
@@ -316,7 +317,7 @@ function Notice({ tone, children }: { tone: "lamp" | "signal"; children: ReactNo
       <div
         className={clsx(
           "flex items-center justify-between gap-4 rounded-xl border px-3.5 py-2.5 text-sm",
-          tone === "lamp" ? "border-lamp/25 bg-lamp-deep/50 text-lamp-2" : "border-signal/30 bg-signal-deep/60 text-[#ffb3ab]",
+          tone === "lamp" ? "border-lamp/25 bg-lamp-deep/50 text-lamp-2" : "border-signal/30 bg-signal-deep/60 text-signal-2",
         )}
       >
         <span className="flex items-center gap-2.5">

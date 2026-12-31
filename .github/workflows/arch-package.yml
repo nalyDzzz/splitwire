@@ -1,0 +1,33 @@
+name: Arch package
+
+# Builds the Linux package. Used by the CI and Release workflows.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install what building needs
+        run: >
+          pacman -Syu --noconfirm --needed git nodejs pnpm rust
+          gtk3 iproute2 kmod libayatana-appindicator nftables polkit webkit2gtk-4.1
+
+      - uses: actions/checkout@v7
+
+      - name: Build the package
+        run: |
+          # makepkg refuses to run as root.
+          useradd --create-home builder
+          chown -R builder: .
+          runuser -u builder -- env HOME=/home/builder pnpm build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch-package
+          path: target/arch/*.pkg.tar.zst
+          if-no-files-found: error

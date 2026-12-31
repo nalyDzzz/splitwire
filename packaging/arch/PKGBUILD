@@ -1,0 +1,40 @@
+# Splitwire for Arch Linux and Omarchy.
+#
+# `pnpm build` runs this on the working tree. To build a release instead, run
+# makepkg here: it downloads the tagged source.
+
+# Set by scripts/bump-version.mjs.
+_version=0.4.1
+pkgname=splitwire
+pkgver=${_version/-/}
+pkgrel=1
+pkgdesc='Per-app split tunneling for WireGuard'
+arch=(x86_64 aarch64)
+url='https://github.com/nalyDzzz/splitwire'
+license=(GPL-3.0-or-later)
+depends=(glibc gtk3 iproute2 kmod libayatana-appindicator libgcc nftables polkit systemd systemd-libs webkit2gtk-4.1)
+makedepends=(cargo nodejs pnpm)
+install=splitwire.install
+# The engine is a release build that's checked against its known checksum, so
+# it stays as it is. Rust strips its own programs.
+options=(!strip !debug !lto)
+source=("$pkgname-$_version.tar.gz::$url/archive/refs/tags/v$_version.tar.gz")
+sha256sums=(SKIP)
+
+prepare() {
+  cd "$pkgname-$_version"
+  pnpm install --frozen-lockfile
+  node scripts/fetch-sing-box.mjs
+  cargo fetch --locked
+}
+
+build() {
+  cd "$pkgname-$_version"
+  cargo build --release --locked -p splitwire-service
+  pnpm --filter splitwire-desktop tauri build --no-bundle -- --locked
+}
+
+package() {
+  cd "$pkgname-$_version"
+  packaging/linux/install.sh "$pkgdir"
+}

@@ -7,6 +7,7 @@
     track (white)  = goes direct
   Archivo's width axis carries hierarchy: expanded for identity,
   normal for reading, condensed caps for panel engravings.
+  On Omarchy, lib/theme.ts replaces these colors with the desktop's.
 */
 
 @theme {
@@ -27,10 +28,13 @@
   --color-lamp: #ffae34;
   --color-lamp-2: #ffc46b;
   --color-lamp-deep: #3a2a12;
+  --color-on-lamp: #090d0f;
   --color-track: #cfd8dc;
   --color-signal: #ff5b4d;
+  --color-signal-2: #ffb3ab;
   --color-signal-deep: #3a1916;
   --color-go: #6fd3a5;
+  --color-shade: rgb(0 0 0 / 0.8);
 
   --text-2xs: 10.5px;
   --text-xs: 11.5px;

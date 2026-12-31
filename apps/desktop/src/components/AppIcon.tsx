@@ -2,9 +2,10 @@ import clsx from "clsx";
 import { Folder, Search } from "lucide-react";
 import { useEffect } from "react";
 
+import { stripExe } from "@/lib/rules";
 import { useStore } from "@/store";
 
-/** An exe's icon, or a quiet monogram tile when it has none. */
+/** An app's icon, or a quiet monogram tile when it has none. */
 export function AppIcon({
   path,
   name,
@@ -58,7 +59,7 @@ export function AppIcon({
 }
 
 function monogram(name: string): string {
-  const stem = name.replace(/\.exe$/i, "").replace(/[^a-z0-9 ._-]/gi, "");
+  const stem = stripExe(name).replace(/[^a-z0-9 ._-]/gi, "");
   const words = stem.split(/[\s._-]+/).filter(Boolean);
   if (words.length >= 2) return (words[0]![0]! + words[1]![0]!).toUpperCase();
   return (stem.slice(0, 2) || "?").replace(/^./, (c) => c.toUpperCase());

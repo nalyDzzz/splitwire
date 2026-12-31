@@ -114,7 +114,7 @@ export function LogsView() {
             <span
               className={clsx(
                 "break-words whitespace-pre-wrap",
-                e.level === "error" ? "text-[#ffb3ab]" : e.level === "debug" ? "text-ink-3" : "text-ink-2",
+                e.level === "error" ? "text-signal-2" : e.level === "debug" ? "text-ink-3" : "text-ink-2",
               )}
             >
               {e.message}

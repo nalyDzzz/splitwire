@@ -70,8 +70,8 @@ export interface Routing {
 export type AppMode = "all" | "selected";
 
 /**
- * Windows resolves DNS for all apps in one system service, so this can't be
- * set per app. "system": normal network DNS, except for `domains`. "tunnel":
+ * The system resolves DNS for all apps in one place, so this can't be set per
+ * app. "system": normal network DNS, except for `domains`. "tunnel":
  * every lookup goes to the tunnel's DNS servers through the tunnel.
  */
 export type DnsMode = "system" | "tunnel";
@@ -84,10 +84,10 @@ export interface AppRule {
 }
 
 /**
- * name: exact exe name ("node.exe"; ".exe" optional)
- * path: exact exe path ("C:\Tools\node.exe")
- * folder: every exe inside a folder, including subfolders
- * keyword: exe name contains the text ("docker")
+ * name: exact program name ("node.exe", ".exe" optional; "node" on Linux)
+ * path: exact program path ("C:\Tools\node.exe", "/opt/node/bin/node")
+ * folder: every program inside a folder, including subfolders
+ * keyword: program name contains the text ("docker")
  */
 export type AppRuleKind = "name" | "path" | "folder" | "keyword";
 
@@ -221,7 +221,7 @@ export interface ProcessInfo {
   name: string;
   /** Full exe path. */
   path: string;
-  /** FileDescription from the exe's version info, e.g. "Visual Studio Code". */
+  /** The app's name, e.g. "Visual Studio Code". */
   description: string | null;
   /** How many running processes use this exe. */
   instances: number;
@@ -249,6 +249,25 @@ export interface Settings {
   autoCheckUpdates: boolean;
   /** Fetch a test page through the tunnel every 30 s (applies on next connect). */
   healthCheck: boolean;
+  /** Take the colors of the desktop's theme, on Omarchy. */
+  followDesktopTheme: boolean;
+}
+
+/** What the UI adapts to, besides the platform (see platform.ts). */
+export interface Environment {
+  /** The window manager arranges windows, so there's nothing to minimize or maximize. */
+  tiling: boolean;
+  /** Whether the app installs its own updates, rather than the system's package manager. */
+  updatesItself: boolean;
+  /** Null unless this is Omarchy. */
+  theme: DesktopTheme | null;
+}
+
+/** Colors as "#rrggbb". */
+export interface DesktopTheme {
+  accent: string;
+  background: string;
+  foreground: string;
 }
 
 export interface UpdateInfo {

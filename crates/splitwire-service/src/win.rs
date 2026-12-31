@@ -121,8 +121,8 @@ unsafe extern "system" fn ignore_ctrl_event(_ctrl_type: u32) -> BOOL {
 }
 
 /// Asks a process started with `CREATE_NEW_PROCESS_GROUP` (and sharing our
-/// console) to exit, as if Ctrl+Break was pressed.
-pub fn send_ctrl_break(pid: u32) -> anyhow::Result<()> {
+/// console) to exit cleanly, as if Ctrl+Break was pressed.
+pub fn terminate(pid: u32) -> anyhow::Result<()> {
     unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) }.context("GenerateConsoleCtrlEvent failed")
 }
 
@@ -149,7 +149,7 @@ pub fn is_elevated() -> bool {
 
 /// Empties Windows' DNS cache, like `ipconfig /flushdns`. Returns whether it
 /// worked.
-pub fn flush_dns_cache() -> bool {
+pub async fn flush_dns_cache() -> bool {
     // Exported by dnsapi.dll since Windows 2000, but not in the SDK's
     // import library, so it's linked by name.
     #[link(name = "dnsapi", kind = "raw-dylib")]

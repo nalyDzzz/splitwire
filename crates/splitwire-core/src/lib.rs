@@ -3,13 +3,16 @@
 //! - [`model`]: the tunnel model the UI edits and the service runs.
 //! - [`wgconf`]: import/export of WireGuard `.conf` files (including WireSock/TunnlTo extensions).
 //! - [`singbox`]: turns a [`model::Tunnel`] into a sing-box engine config.
-//! - [`ipc`]: the request/response protocol spoken over the service's named pipe.
+//! - [`ipc`]: the request/response protocol spoken over the service's named pipe or Unix socket.
 //! - [`keys`]: WireGuard key generation.
+//! - `program` (Linux): the program that really runs behind symlinks and launcher scripts.
 
 pub mod consts;
 pub mod ipc;
 pub mod keys;
 pub mod model;
+#[cfg(unix)]
+pub mod program;
 pub mod singbox;
 pub mod wgconf;
 

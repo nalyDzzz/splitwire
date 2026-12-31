@@ -110,10 +110,16 @@ pub fn parse_engine_line(line: &str) -> EngineLine {
 
 pub fn init_console_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Set by systemd when output goes to the journal, which adds the time.
+    if std::env::var_os("JOURNAL_STREAM").is_some() {
+        tracing_subscriber::fmt().with_env_filter(filter).with_target(false).with_ansi(false).without_time().init();
+        return;
+    }
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
 }
 
 /// Logs to daily files in `%ProgramData%\Splitwire\logs`, keeping a week.
+#[cfg(windows)]
 pub fn init_service_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let dir = crate::paths::service_log_dir();
     std::fs::create_dir_all(&dir).ok()?;

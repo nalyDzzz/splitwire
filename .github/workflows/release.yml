@@ -1,8 +1,8 @@
 name: Release
 
 # Push a tag like v0.2.0 (see CONTRIBUTING.md, "Releasing") to build the
-# installer and publish it as a GitHub release, with the latest.json the
-# in-app updater reads.
+# Windows installer and the Arch Linux package, and publish both as a GitHub
+# release, with the latest.json the in-app updater reads.
 on:
   push:
     tags: ["v*"]
@@ -11,7 +11,13 @@ permissions:
   contents: write
 
 jobs:
+  arch-package:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/arch-package.yml
+
   release:
+    needs: arch-package
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -54,21 +60,31 @@ jobs:
       - name: Build the installer
         run: pnpm build
 
-      - name: Stage the installer
+      - uses: actions/download-artifact@v8
+        with:
+          name: arch-package
+          path: arch-package
+
+      - name: Stage the downloads
         shell: bash
         run: |
           mkdir -p release
           cp "target/release/bundle/nsis/$INSTALLER" release/
+          cp arch-package/*.pkg.tar.zst release/
+          echo "PACKAGE=$(basename arch-package/*.pkg.tar.zst)" >> "$GITHUB_ENV"
 
       # Authenticode signing (e.g. SignPath) goes here, before the updater
       # signature, so that signature covers the final file.
 
-      - name: Sign the installer for the updater
+      - name: Sign the downloads for the updater
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pnpm --filter splitwire-desktop exec tauri signer sign --app-version "$VERSION" "$GITHUB_WORKSPACE/release/$INSTALLER"
+        run: |
+          for file in "$INSTALLER" "$PACKAGE"; do
+            pnpm --filter splitwire-desktop exec tauri signer sign --app-version "$VERSION" "$GITHUB_WORKSPACE/release/$file"
+          done
 
       - name: Write release notes and the updater manifest
         shell: bash
@@ -89,8 +105,9 @@ jobs:
           fi
           node scripts/updater-manifest.mjs \
             --version "$VERSION" \
-            --installer "release/$INSTALLER" \
-            --url "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$INSTALLER" \
+            --windows "release/$INSTALLER" \
+            --linux "release/$PACKAGE" \
+            --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \
             --notes-file changes.md \
             --out release/latest.json
           { cat .github/release-notes.md; echo; cat changes.md; } > body.md
@@ -99,7 +116,7 @@ jobs:
         shell: bash
         run: |
           cd release
-          sha256sum "$INSTALLER" > SHA256SUMS.txt
+          sha256sum "$INSTALLER" "$PACKAGE" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish the release

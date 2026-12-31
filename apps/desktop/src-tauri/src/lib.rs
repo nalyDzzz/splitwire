@@ -2,15 +2,23 @@
 //! side of the service pipe. Runs without admin rights; the privileged work
 //! happens in `splitwire-service`.
 
+#[cfg(target_os = "linux")]
+mod cli;
 mod commands;
+#[cfg(target_os = "linux")]
+mod desktop_entries;
 mod elevate;
+mod environment;
 mod icons;
+#[cfg(target_os = "linux")]
+mod omarchy;
 mod processes;
 mod service_client;
 mod store;
 mod tray;
 mod updater;
 
+use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -37,7 +45,11 @@ pub struct AppState {
     frontend_ready: AtomicBool,
 }
 
-pub fn run() {
+pub fn run() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = cli::run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        return code;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -55,6 +67,8 @@ pub fn run() {
         ))
         .manage(updater::UpdateState::default())
         .setup(move |app| {
+            #[cfg(target_os = "linux")]
+            omarchy::follow(app.handle());
             let dir = app.path().app_local_data_dir()?;
             let store = Store::load(dir).map_err(|e| format!("{e:#}"))?;
             // Reconnect what an update interrupted, else honour connect-on-launch.
@@ -137,12 +151,14 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::frontend_ready,
+            environment::get_environment,
             updater::check_for_update,
             updater::get_available_update,
             updater::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Splitwire");
+    ExitCode::SUCCESS
 }
 
 /// Polls the service about once a second (or right away when poked) and

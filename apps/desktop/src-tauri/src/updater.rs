@@ -5,6 +5,8 @@
 //! public half is in tauri.conf.json, so a download that doesn't match is
 //! never run. Installing runs the new NSIS installer in passive mode (it
 //! updates the service too), which exits this app and relaunches it after.
+//! On Linux pacman installs the new package, unless Splitwire came from a
+//! package repository: then it's updated along with the rest of the system.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -60,6 +62,30 @@ struct UpdateProgress {
     total: Option<u64>,
 }
 
+/// Whether updating is up to the app, rather than the system.
+#[cfg(windows)]
+pub async fn updates_itself() -> bool {
+    true
+}
+
+/// Whether updating is up to the app, rather than the system: only for a
+/// pacman package that isn't in one of the system's repositories.
+#[cfg(target_os = "linux")]
+pub async fn updates_itself() -> bool {
+    static ANSWER: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    async fn pacman(args: &[&str]) -> Option<String> {
+        let output = tokio::process::Command::new("pacman").args(args).output().await.ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+    *ANSWER
+        .get_or_init(|| async {
+            let Ok(exe) = std::env::current_exe() else { return false };
+            let Some(package) = pacman(&["-Qqo", &exe.to_string_lossy()]).await else { return false };
+            pacman(&["-Si", &package]).await.is_none()
+        })
+        .await
+}
+
 fn updater(app: &AppHandle) -> anyhow::Result<Updater> {
     let mut builder = app.updater_builder();
     // For testing against a local or staged manifest. Signatures are still
@@ -80,6 +106,9 @@ pub async fn check(app: &AppHandle) -> anyhow::Result<Option<UpdateInfo>> {
 
 /// Background checks while the app runs, when enabled in settings.
 pub async fn check_periodically(app: AppHandle) {
+    if !updates_itself().await {
+        return;
+    }
     tokio::time::sleep(FIRST_CHECK_DELAY).await;
     loop {
         let enabled = app.state::<AppState>().store.lock().unwrap().settings.auto_check_updates;
@@ -109,7 +138,8 @@ pub async fn get_available_update(app: AppHandle) -> Option<UpdateInfo> {
 }
 
 /// Downloads, verifies and installs the pending update. On Windows the app
-/// exits as the installer starts, so a successful call never returns.
+/// exits as the installer starts, and on Linux it restarts once the package is
+/// installed, so a successful call never returns.
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Result<(), CommandError> {
     let state = app.state::<UpdateState>();
@@ -171,6 +201,31 @@ async fn download_and_install(app: &AppHandle) -> anyhow::Result<()> {
     }
 
     tracing::info!("installing update {}", update.version);
+    #[cfg(windows)]
     update.install(bytes)?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) = install_package(app, &bytes).await {
+        app_state.store.lock().unwrap().take_resume();
+        return Err(error);
+    }
     Ok(())
+}
+
+/// Hands the downloaded, verified package to pacman, and starts the new app.
+#[cfg(target_os = "linux")]
+async fn install_package(app: &AppHandle, bytes: &[u8]) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let service = crate::commands::service_exe(app).ok_or_else(|| anyhow::anyhow!("the Splitwire service wasn't found"))?;
+    let dir = app.path().app_cache_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let package = dir.join("splitwire-update.pkg.tar.zst");
+    crate::store::write_private(&package, bytes)?;
+    let path = package.to_string_lossy().into_owned();
+    let sha256: String = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    let result =
+        tauri::async_runtime::spawn_blocking(move || crate::elevate::run_elevated(&service, &["update", &path, &sha256])).await;
+    let _ = std::fs::remove_file(&package);
+    result??;
+    app.restart()
 }

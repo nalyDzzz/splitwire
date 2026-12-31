@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "pnpm --filter splitwire-desktop tauri dev",
     "dev:web": "pnpm --filter splitwire-desktop dev",
-    "service": "cargo run -p splitwire-service -- run",
+    "service": "node scripts/service.mjs",
     "fetch:engine": "node scripts/fetch-sing-box.mjs",
     "build": "node scripts/build.mjs",
     "check": "cargo clippy --workspace --all-targets && pnpm --filter splitwire-desktop typecheck",

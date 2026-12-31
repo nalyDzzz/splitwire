@@ -2,10 +2,16 @@
 // AppRule::to_path_regex and check_domain in crates/splitwire-core/src/model.rs.
 
 import { basename } from "./format";
+import { isLinux } from "./platform";
 import type { AppRule, AppRuleKind, ProcessInfo, Routing } from "./types";
 
-const stripExe = (name: string) => name.replace(/\.exe$/i, "");
-const normPath = (path: string) => path.trim().replace(/\//g, "\\").replace(/\\+$/, "");
+/** A program's name without ".exe", which rules leave out on Windows. */
+export const stripExe = (name: string) => (isLinux ? name : name.replace(/\.exe$/i, ""));
+const normPath = (path: string) =>
+  isLinux ? path.trim().replace(/(?<=.)\/+$/, "") : path.trim().replace(/\//g, "\\").replace(/\\+$/, "");
+/** Paths tell upper and lower case apart on Linux, so rules do too. */
+const pathKey = (path: string) => (isLinux ? normPath(path) : normPath(path).toLowerCase());
+const SEP = isLinux ? "/" : "\\";
 
 /** A key that's equal for rules matching the same thing. */
 export function ruleKey(rule: AppRule): string {
@@ -15,24 +21,24 @@ export function ruleKey(rule: AppRule): string {
       return `name:${stripExe(value).toLowerCase()}`;
     case "path":
     case "folder":
-      return `${rule.kind}:${normPath(value).toLowerCase()}`;
+      return `${rule.kind}:${pathKey(value)}`;
     case "keyword":
       return `keyword:${value.toLowerCase()}`;
   }
 }
 
 export function ruleMatchesPath(rule: AppRule, path: string): boolean {
-  const lower = path.toLowerCase();
+  const name = basename(path).toLowerCase();
   const value = rule.value.trim().toLowerCase();
   switch (rule.kind) {
     case "name":
-      return stripExe(basename(lower)) === stripExe(value) && /\.exe$/i.test(lower);
+      return stripExe(name) === stripExe(value) && (isLinux || name.endsWith(".exe"));
     case "path":
-      return lower === normPath(value);
+      return pathKey(path) === pathKey(rule.value);
     case "folder":
-      return lower.startsWith(`${normPath(value)}\\`);
+      return pathKey(path).startsWith(`${pathKey(rule.value)}${SEP}`);
     case "keyword":
-      return basename(lower).includes(value);
+      return name.includes(value);
   }
 }
 
@@ -41,7 +47,7 @@ export function matchProcess(rule: AppRule, processes: ProcessInfo[]): ProcessIn
   return processes.find((p) => ruleMatchesPath(rule, p.path));
 }
 
-/** Exe whose icon represents this rule. Folder and keyword rules use a glyph instead. */
+/** Program whose icon represents this rule. Folder and keyword rules use a glyph instead. */
 export function ruleIconPath(rule: AppRule, processes: ProcessInfo[]): string | null {
   if (rule.kind === "folder" || rule.kind === "keyword") return null;
   if (rule.pathHint) return rule.pathHint;
@@ -58,7 +64,7 @@ export function ruleLabel(rule: AppRule, processes: ProcessInfo[]): RuleLabel {
   const value = rule.value.trim();
   switch (rule.kind) {
     case "name": {
-      const exe = /\.exe$/i.test(value) ? value : `${value}.exe`;
+      const exe = isLinux || /\.exe$/i.test(value) ? value : `${value}.exe`;
       const description = matchProcess(rule, processes)?.description;
       return { title: description || stripExe(value), detail: exe };
     }
@@ -67,14 +73,14 @@ export function ruleLabel(rule: AppRule, processes: ProcessInfo[]): RuleLabel {
       return { title: description || stripExe(basename(value)), detail: value };
     }
     case "folder":
-      return { title: `${basename(value)} folder`, detail: `${normPath(value)}\\…` };
+      return { title: `${basename(value)} folder`, detail: `${normPath(value)}${SEP}…` };
     case "keyword":
-      return { title: `Names containing “${value}”`, detail: `*${value}*.exe` };
+      return { title: `Names containing “${value}”`, detail: `*${value}*${isLinux ? "" : ".exe"}` };
   }
 }
 
 export const KIND_LABEL: Record<AppRuleKind, string> = {
-  name: "Exe name",
+  name: isLinux ? "Program name" : "Exe name",
   path: "Exact file",
   folder: "Folder",
   keyword: "Name contains",
@@ -89,12 +95,13 @@ export function conflictKeys(routing: Routing): Set<string> {
 export function ruleHasError(rule: AppRule): string | null {
   const value = rule.value.trim();
   if (!value) return "Enter a value";
-  const hasSep = /[\\/]/.test(value);
+  const hasSep = isLinux ? value.includes("/") : /[\\/]/.test(value);
   if ((rule.kind === "name" || rule.kind === "keyword") && hasSep) {
     return "Use an exact file or folder rule to match by location";
   }
-  if ((rule.kind === "path" || rule.kind === "folder") && !/^([a-z]:[\\/]|\\\\|\/\/)/i.test(value)) {
-    return "Use a full path, like C:\\Program Files\\App";
+  const fullPath = isLinux ? /^\// : /^([a-z]:[\\/]|\\\\|\/\/)/i;
+  if ((rule.kind === "path" || rule.kind === "folder") && !fullPath.test(value)) {
+    return `Use a full path, like ${isLinux ? "/opt/app" : "C:\\Program Files\\App"}`;
   }
   return null;
 }

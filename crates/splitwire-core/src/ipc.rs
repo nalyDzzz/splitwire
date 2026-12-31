@@ -1,6 +1,7 @@
 //! Protocol between the desktop app and the service.
 //!
-//! Transport: the named pipe in [`crate::consts::PIPE_NAME`]. Each connection
+//! Transport: the named pipe in [`crate::consts::PIPE_NAME`] on Windows, the
+//! Unix socket in [`crate::consts::SOCKET_PATH`] on Linux. Each connection
 //! carries one request and one response, each a single line of JSON.
 
 use serde::{Deserialize, Serialize};

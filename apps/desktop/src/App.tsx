@@ -25,8 +25,11 @@ export function App() {
 
   useEffect(() => {
     void init().finally(() => {
-      // Let the first frame paint before the window appears.
-      requestAnimationFrame(() => void api.frontendReady().catch(() => {}));
+      // Let the first frame paint before the window appears. WebKitGTK doesn't
+      // paint hidden windows, so don't count on it.
+      const show = () => void api.frontendReady().catch(() => {});
+      requestAnimationFrame(show);
+      setTimeout(show, 50);
     });
   }, [init]);
 

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Splitwire
+GenericName=VPN
+Comment=Choose which apps go through your WireGuard VPN
+Exec=splitwire
+Icon=splitwire
+Terminal=false
+Categories=Network;
+Keywords=wireguard;split;tunnel;proxy;
+StartupWMClass=splitwire

@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { Mark } from "@/components/Mark";
 import { Button, Lamp, Spinner, Switch } from "@/components/ui";
 import { isMockBackend } from "@/lib/api";
+import { ASKS_PERMISSION, isLinux } from "@/lib/platform";
 import type { Settings } from "@/lib/types";
 import { useStore } from "@/store";
 
@@ -14,6 +15,8 @@ export function SettingsView() {
   const installService = useStore((s) => s.installService);
   const busy = useStore((s) => s.busy);
   const tunnels = useStore((s) => s.tunnels);
+  const environment = useStore((s) => s.environment);
+  const startAtLogin = isLinux ? "Start when you log in" : "Start with Windows";
 
   const toggle = (key: keyof Settings) => (value: boolean) => void updateSettings({ [key]: value });
   const last = tunnels.find((t) => t.id === settings?.lastTunnelId);
@@ -30,8 +33,8 @@ export function SettingsView() {
           >
             <Switch label="Keep running in the tray" checked={!!settings?.closeToTray} onChange={toggle("closeToTray")} disabled={!settings} />
           </Row>
-          <Row title="Start with Windows" detail="Opens quietly in the tray when you sign in.">
-            <Switch label="Start with Windows" checked={!!settings?.launchAtLogin} onChange={toggle("launchAtLogin")} disabled={!settings} />
+          <Row title={startAtLogin} detail="Opens quietly in the tray when you sign in.">
+            <Switch label={startAtLogin} checked={!!settings?.launchAtLogin} onChange={toggle("launchAtLogin")} disabled={!settings} />
           </Row>
           <Row
             title="Connect when Splitwire starts"
@@ -39,6 +42,11 @@ export function SettingsView() {
           >
             <Switch label="Connect when Splitwire starts" checked={!!settings?.connectOnLaunch} onChange={toggle("connectOnLaunch")} disabled={!settings} />
           </Row>
+          {environment.theme && (
+            <Row title="Match the Omarchy theme" detail="Takes your desktop's colors, and changes with them.">
+              <Switch label="Match the Omarchy theme" checked={!!settings?.followDesktopTheme} onChange={toggle("followDesktopTheme")} disabled={!settings} />
+            </Row>
+          )}
         </Group>
 
         <UpdatesGroup />
@@ -51,8 +59,10 @@ export function SettingsView() {
             <Switch label="Tunnel health check" checked={!!settings?.healthCheck} onChange={toggle("healthCheck")} disabled={!settings} />
           </Row>
           <p className="px-4 py-3.5 text-xs text-ink-3">
-            Splitwire doesn't collect or send anything about you. Its only requests of its own are the health check
-            and update checks (to GitHub), and both can be turned off.
+            Splitwire doesn't collect or send anything about you.{" "}
+            {environment.updatesItself
+              ? "Its only requests of its own are the health check and update checks (to GitHub), and both can be turned off."
+              : "Its only request of its own is the health check, and it can be turned off."}
           </p>
         </Group>
 
@@ -68,7 +78,9 @@ export function SettingsView() {
                 {service?.kind === "running"
                   ? "Running"
                   : service?.kind === "notInstalled"
-                    ? "Not installed"
+                    ? isLinux
+                      ? "Not turned on"
+                      : "Not installed"
                     : service?.kind === "stopped"
                       ? "Stopped"
                       : service?.kind === "unreachable"
@@ -80,17 +92,19 @@ export function SettingsView() {
               service?.kind === "running"
                 ? "Runs tunnels with administrator rights, so this app doesn't need them."
                 : service?.kind === "notInstalled"
-                  ? "Splitwire needs its service to connect. Windows asks for permission once."
+                  ? `Splitwire needs its service to connect. ${ASKS_PERMISSION}`
                   : service?.kind === "stopped"
-                    ? "Start “Splitwire Tunnel Service” in Windows Services."
+                    ? isLinux
+                      ? "It's turned on but isn't running."
+                      : "Start “Splitwire Tunnel Service” in Windows Services."
                     : service?.kind === "unreachable"
                       ? service.message
                       : ""
             }
           >
-            {service?.kind === "notInstalled" && (
+            {(service?.kind === "notInstalled" || (isLinux && service?.kind === "stopped")) && (
               <Button variant="primary" onClick={installService} disabled={busy} icon={busy ? <Spinner /> : <ShieldAlert size={14} />}>
-                {busy ? "Installing…" : "Install service"}
+                {busy ? "Setting up…" : !isLinux ? "Install service" : service.kind === "stopped" ? "Start" : "Turn on"}
               </Button>
             )}
           </Row>
@@ -130,6 +144,7 @@ function UpdatesGroup() {
   const settings = useStore((s) => s.settings);
   const updateSettings = useStore((s) => s.updateSettings);
   const appVersion = useStore((s) => s.appVersion);
+  const updatesItself = useStore((s) => s.environment.updatesItself);
   const update = useStore((s) => s.update);
   const phase = useStore((s) => s.updatePhase);
   const error = useStore((s) => s.updateError);
@@ -146,6 +161,17 @@ function UpdatesGroup() {
           : phase === "error"
             ? error
             : "Updates download from GitHub Releases and are verified before they install.";
+
+  if (!updatesItself) {
+    return (
+      <Group title="Updates">
+        <Row
+          title={`Splitwire ${appVersion ?? ""}`.trim()}
+          detail="Installed by your system's package manager, which also updates it."
+        />
+      </Group>
+    );
+  }
 
   return (
     <Group title="Updates">

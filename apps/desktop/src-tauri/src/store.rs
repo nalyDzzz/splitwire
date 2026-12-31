@@ -2,6 +2,7 @@
 //!
 //! Tunnels contain private keys, so on Windows the file is encrypted with
 //! DPAPI for the current user (the same approach as WireGuard for Windows).
+//! On Linux only the user can read the files, like SSH keys.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,8 @@ pub struct Settings {
     pub auto_check_updates: bool,
     /// Probe the tunnel by fetching a test page through it.
     pub health_check: bool,
+    /// Take the colors of the desktop's theme, on Omarchy.
+    pub follow_desktop_theme: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +40,7 @@ impl Default for Settings {
             last_tunnel_id: None,
             auto_check_updates: true,
             health_check: true,
+            follow_desktop_theme: true,
         }
     }
 }
@@ -61,7 +65,7 @@ pub struct Store {
 
 impl Store {
     pub fn load(dir: PathBuf) -> anyhow::Result<Self> {
-        fs::create_dir_all(&dir).with_context(|| format!("can't create {}", dir.display()))?;
+        create_private_dir(&dir).with_context(|| format!("can't create {}", dir.display()))?;
 
         let tunnels = match fs::read(dir.join(TUNNELS_FILE)) {
             Ok(bytes) => {
@@ -125,11 +129,39 @@ impl Store {
     }
 }
 
+/// Creates the folder, which only the user can open.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Writes a file that holds secrets: on Linux, only the user can read it. (On
+/// Windows, the user's folders already work that way.)
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        // The mode above only applies to new files.
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    std::io::Write::write_all(&mut file, bytes)
+}
+
 /// Writes to a temp file and renames it over the target, so a crash can't
 /// leave a half-written file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).with_context(|| format!("can't write {}", tmp.display()))?;
+    write_private(&tmp, bytes).with_context(|| format!("can't write {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("can't replace {}", path.display()))
 }
 
@@ -170,6 +202,8 @@ mod protect {
     }
 }
 
+/// Other systems have nothing like DPAPI that's always there: a desktop
+/// keyring may be missing, or locked when the app starts with the session.
 #[cfg(not(windows))]
 mod protect {
     pub fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -201,6 +235,13 @@ mod tests {
         let raw = fs::read(dir.join(TUNNELS_FILE)).unwrap();
         if cfg!(windows) {
             assert!(!String::from_utf8_lossy(&raw).contains(&tunnel.interface.private_key));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&dir), mode(&dir.join(TUNNELS_FILE))), (0o700, 0o600));
         }
 
         let reloaded = Store::load(dir.clone()).unwrap();

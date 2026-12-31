@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::Serialize;
+use splitwire_core::consts::SERVICE_EXE;
 use splitwire_core::ipc::{Connection, LogEntry, Request, Response};
 use splitwire_core::model::{Tunnel, ValidationError};
 use splitwire_core::wgconf::{self, ImportedTunnel};
@@ -14,7 +15,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::processes::{self, PickedApp, ProcessInfo};
 use crate::service_client::{self, ClientError, ServiceStatus};
-use crate::store::Settings;
+use crate::store::{self, Settings};
 use crate::{elevate, AppState};
 
 /// Shape of a rejected command promise. Mirrors `CommandError` in types.ts.
@@ -134,7 +135,7 @@ pub async fn export_tunnel_file(app: AppHandle, state: State<'_, AppState>, id: 
     let Some(path) = picked.and_then(|p| p.into_path().ok()) else {
         return Ok(false);
     };
-    std::fs::write(&path, wgconf::to_conf(&tunnel, true))
+    store::write_private(&path, wgconf::to_conf(&tunnel, true).as_bytes())
         .map_err(|e| CommandError::other(format!("Couldn't write {}: {e}", path.display())))?;
     Ok(true)
 }
@@ -166,22 +167,25 @@ pub fn get_service_status(state: State<'_, AppState>) -> ServiceStatus {
 
 #[tauri::command]
 pub async fn install_service(app: AppHandle) -> CmdResult<()> {
-    let exe = service_exe(&app).ok_or_else(|| CommandError::other("splitwire-service.exe wasn't found next to the app"))?;
-    tauri::async_runtime::spawn_blocking(move || elevate::run_elevated(&exe, "install"))
+    let exe = service_exe(&app).ok_or_else(|| CommandError::other(format!("{SERVICE_EXE} wasn't found next to the app")))?;
+    tauri::async_runtime::spawn_blocking(move || elevate::run_elevated(&exe, &["install"]))
         .await
         .map_err(|e| CommandError::other(e.to_string()))??;
     crate::refresh(&app);
     Ok(())
 }
 
-/// Installed builds keep the service in `engine\`; dev builds have it next to the app.
-fn service_exe(app: &AppHandle) -> Option<PathBuf> {
+/// Installed builds keep the service in `engine\`, or `/usr/lib/splitwire/`
+/// on Linux; dev builds have it next to the app.
+pub fn service_exe(app: &AppHandle) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(resources) = app.path().resource_dir() {
-        candidates.push(resources.join("engine").join("splitwire-service.exe"));
+        candidates.push(resources.join("engine").join(SERVICE_EXE));
     }
+    #[cfg(target_os = "linux")]
+    candidates.push(PathBuf::from("/usr/lib/splitwire").join(SERVICE_EXE));
     if let Ok(exe) = std::env::current_exe() {
-        candidates.push(exe.with_file_name("splitwire-service.exe"));
+        candidates.push(exe.with_file_name(SERVICE_EXE));
     }
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -228,7 +232,7 @@ pub async fn list_processes() -> CmdResult<Vec<ProcessInfo>> {
 
 #[tauri::command]
 pub async fn get_icons(app: AppHandle, paths: Vec<String>) -> CmdResult<HashMap<String, Option<String>>> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().icons.get_many(&paths))
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().icons.get_many(&app, &paths))
         .await
         .map_err(|e| CommandError::other(e.to_string()))
 }
@@ -236,13 +240,17 @@ pub async fn get_icons(app: AppHandle, paths: Vec<String>) -> CmdResult<HashMap<
 #[tauri::command]
 pub async fn pick_executable(app: AppHandle) -> CmdResult<Option<PickedApp>> {
     let picked = tauri::async_runtime::spawn_blocking(move || {
-        app.dialog().file().set_title("Choose an app").add_filter("Programs", &["exe"]).blocking_pick_file()
+        let dialog = app.dialog().file().set_title("Choose an app");
+        #[cfg(windows)]
+        let dialog = dialog.add_filter("Programs", &["exe"]);
+        // Programs have no extension on Linux.
+        #[cfg(target_os = "linux")]
+        let dialog = dialog.set_directory("/usr/bin");
+        dialog.blocking_pick_file()
     })
     .await
     .map_err(|e| CommandError::other(e.to_string()))?;
-    Ok(picked
-        .and_then(|p| p.into_path().ok())
-        .map(|p| PickedApp::from_path(p.to_string_lossy().into_owned())))
+    Ok(picked.and_then(|p| p.into_path().ok()).map(|p| PickedApp::choose(&p)).transpose()?)
 }
 
 #[tauri::command]

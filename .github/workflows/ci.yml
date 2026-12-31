@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: windows-latest
@@ -33,3 +36,55 @@ jobs:
 
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  linux:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install what building needs
+        run: >
+          pacman -Syu --noconfirm --needed git nodejs pnpm rust
+          gtk3 iproute2 libayatana-appindicator nftables webkit2gtk-4.1
+
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+
+      - run: pnpm install --frozen-lockfile
+      - name: Fetch sing-box (used by the engine tests)
+        run: node scripts/fetch-sing-box.mjs
+
+      - name: Build the UI (the app embeds it)
+        run: pnpm --filter splitwire-desktop build
+
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  arch-package:
+    uses: ./.github/workflows/arch-package.yml
+
+  # Real tunnels with the installed package: routing, DNS, crashes and the
+  # kill switch, against a small internet inside a container.
+  linux-tunnels:
+    needs: arch-package
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - apps all_apps_and_bypass local_network domains
+          - disconnect recovery kill_switch crash access
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: arch-package
+          path: package
+      - name: Load the kernel modules
+        run: |
+          modules="wireguard tun nf_tables nft_ct nft_socket nft_reject_inet"
+          sudo modprobe -a $modules || {
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe -a $modules
+          }
+      - run: sudo tests/linux/run.sh package/*.pkg.tar.zst ${{ matrix.tests }}
