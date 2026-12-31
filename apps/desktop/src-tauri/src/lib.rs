@@ -2,15 +2,23 @@
 //! side of the service pipe. Runs without admin rights; the privileged work
 //! happens in `splitwire-service`.
 
+#[cfg(target_os = "linux")]
+mod cli;
 mod commands;
+#[cfg(target_os = "linux")]
+mod desktop_entries;
 mod elevate;
+mod environment;
 mod icons;
+#[cfg(target_os = "linux")]
+mod omarchy;
 mod processes;
 mod service_client;
 mod store;
 mod tray;
 mod updater;
 
+use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -37,7 +45,11 @@ pub struct AppState {
     frontend_ready: AtomicBool,
 }
 
-pub fn run() {
+pub fn run() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = cli::run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        return code;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -55,6 +67,8 @@ pub fn run() {
         ))
         .manage(updater::UpdateState::default())
         .setup(move |app| {
+            #[cfg(target_os = "linux")]
+            omarchy::follow(app.handle());
             let dir = app.path().app_local_data_dir()?;
             let store = Store::load(dir).map_err(|e| format!("{e:#}"))?;
             // Reconnect what an update interrupted, else honour connect-on-launch.
@@ -137,12 +151,14 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::frontend_ready,
+            environment::get_environment,
             updater::check_for_update,
             updater::get_available_update,
             updater::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Splitwire");
+    ExitCode::SUCCESS
 }
 
 /// Polls the service about once a second (or right away when poked) and
@@ -154,6 +170,10 @@ async fn poll_status(app: AppHandle) {
     loop {
         let status = service_client::probe(&mut versions).await;
         if last.as_ref() != Some(&status) {
+            let tunnel = |status: &ServiceStatus| status.engine().map(|e| (e.state, e.tunnel_id.clone()));
+            if last.as_ref().map(tunnel) != Some(tunnel(&status)) {
+                state.store.lock().unwrap().sync_last_tunnel();
+            }
             *state.status.lock().unwrap() = status.clone();
             let _ = app.emit("service-status", &status);
             if let Some(tray) = state.tray.lock().unwrap().as_mut() {
@@ -176,6 +196,7 @@ pub(crate) fn refresh(app: &AppHandle) {
 pub(crate) async fn connect_tunnel(app: &AppHandle, state: &AppState, tunnel_id: &str) -> Result<(), CommandError> {
     let (tunnel, options) = {
         let mut store = state.store.lock().unwrap();
+        store.sync_last_tunnel();
         let tunnel = store.tunnel(tunnel_id).cloned().ok_or_else(|| CommandError::Other { message: "Tunnel not found".into() })?;
         if store.settings.last_tunnel_id.as_deref() != Some(tunnel_id) {
             store.settings.last_tunnel_id = Some(tunnel_id.to_string());
@@ -227,7 +248,8 @@ pub(crate) fn toggle_from_tray(app: &AppHandle) {
             }
             Some(_) => {
                 let target = {
-                    let store = state.store.lock().unwrap();
+                    let mut store = state.store.lock().unwrap();
+                    store.sync_last_tunnel();
                     store
                         .settings
                         .last_tunnel_id

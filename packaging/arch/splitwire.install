@@ -1,0 +1,10 @@
+post_install() {
+  echo "Open Splitwire and turn on its service there, or run:"
+  echo "  sudo systemctl enable --now splitwire"
+}
+
+pre_remove() {
+  # Only when removed for good; upgrades don't run this. After an upgrade the
+  # service restarts itself once no tunnel is up.
+  systemctl disable --now splitwire.service >/dev/null 2>&1 || :
+}

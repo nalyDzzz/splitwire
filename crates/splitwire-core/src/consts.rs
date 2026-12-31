@@ -8,6 +8,18 @@ pub const SERVICE_DISPLAY_NAME: &str = "Splitwire Tunnel Service";
 pub const SERVICE_DESCRIPTION: &str =
     "Runs Splitwire tunnels and routes the apps you choose through them.";
 
+/// The systemd unit that runs the service on Linux.
+pub const SYSTEMD_UNIT: &str = "splitwire.service";
+
+/// The engine's file name.
+pub const ENGINE_EXE: &str = if cfg!(windows) { "sing-box.exe" } else { "sing-box" };
+/// The service's file name.
+pub const SERVICE_EXE: &str = if cfg!(windows) { "splitwire-service.exe" } else { "splitwire-service" };
+
+/// Unix socket the service listens on. People logged in at this machine may
+/// connect; the service checks who is calling.
+pub const SOCKET_PATH: &str = "/run/splitwire/service.sock";
+
 /// Named pipe the service listens on. Interactive users may connect.
 pub const PIPE_NAME: &str = r"\\.\pipe\splitwire-service";
 

@@ -5,8 +5,11 @@
 //   ?empty                                       start with no tunnels
 //   ?connect=<tunnel name>                       connect to a tunnel on load
 //   ?health=failing                              connected, but nothing gets through
-//   ?update[=fail]                               a newer release is available (installing it fails)
+//   ?update[=fail|system]                        a newer release is available (installing it fails), or updates
+//                                                are up to the system's package manager
 //   ?drop                                        the tunnel drops a few seconds after connecting
+//   ?platform=windows|linux                      whose apps and wording to show (default: this system's)
+//   ?theme=<name>                                an Omarchy theme: ember, tokyo, latte, mono or matrix
 // The tunnel named "lab" always fails to connect, to show the failed state.
 // "home" has the kill switch on, so a drop there shows what it blocks.
 // `window.splitwireMock.dropConf()` simulates dropping a .conf on the window,
@@ -14,11 +17,13 @@
 
 import type { Backend } from "./api";
 import { basename } from "./format";
+import { isLinux } from "./platform";
 import { inDomain, isCidr, parseDomain, parseHost, ruleMatchesPath } from "./rules";
 import type {
   AppRule,
   CommandError,
   Connection,
+  DesktopTheme,
   EngineStatus,
   ImportedTunnel,
   LogEntry,
@@ -62,7 +67,10 @@ async function derivePublicKey(privateKey: string): Promise<string> {
 }
 
 const names = (list: string[]): AppRule[] =>
-  list.map((value) => ({ kind: "name", value: `${value}.exe`, pathHint: null }));
+  list.map((value) => ({ kind: "name", value: isLinux ? linuxName(value) : `${value}.exe`, pathHint: null }));
+
+/** "webstorm64" on Windows is "webstorm" on Linux. */
+const linuxName = (name: string) => name.replace(/(\.exe|64|64\.exe)$/, "").replace(/^(Code|MySQLWorkbench|Beekeeper Studio)$/, (n) => n.toLowerCase().replace(" ", "-"));
 
 const SEED: Tunnel[] = [
   {
@@ -131,9 +139,9 @@ const SEED: Tunnel[] = [
     routing: {
       appMode: "selected",
       apps: [
-        { kind: "name", value: "Code.exe", pathHint: null },
+        ...names(["Code"]),
         { kind: "keyword", value: "docker", pathHint: null },
-        { kind: "folder", value: "C:\\Program Files\\JetBrains", pathHint: null },
+        { kind: "folder", value: isLinux ? "/opt/jetbrains" : "C:\\Program Files\\JetBrains", pathHint: null },
       ],
       bypassApps: [],
       bypassIps: [],
@@ -151,7 +159,7 @@ const R = "C:\\Users\\alex\\AppData\\Roaming";
 const PF = "C:\\Program Files";
 const JB = `${PF}\\JetBrains`;
 
-const PROCESSES: ProcessInfo[] = [
+const WINDOWS_PROCESSES: ProcessInfo[] = [
   { name: "webstorm64.exe", path: `${JB}\\WebStorm 2026.2\\bin\\webstorm64.exe`, description: "WebStorm", instances: 1 },
   { name: "phpstorm64.exe", path: `${JB}\\PhpStorm 2026.2\\bin\\phpstorm64.exe`, description: "PhpStorm", instances: 1 },
   { name: "goland64.exe", path: `${JB}\\GoLand 2026.2\\bin\\goland64.exe`, description: "GoLand", instances: 1 },
@@ -181,6 +189,40 @@ const PROCESSES: ProcessInfo[] = [
   { name: "mstsc.exe", path: "C:\\Windows\\System32\\mstsc.exe", description: "Remote Desktop Connection", instances: 1 },
 ];
 
+const LINUX_PROCESSES: ProcessInfo[] = [
+  { name: "webstorm", path: "/opt/jetbrains/webstorm/bin/webstorm", description: "WebStorm", instances: 1 },
+  { name: "goland", path: "/opt/jetbrains/goland/bin/goland", description: "GoLand", instances: 1 },
+  { name: "datagrip", path: "/opt/jetbrains/datagrip/bin/datagrip", description: "DataGrip", instances: 1 },
+  { name: "java", path: "/usr/lib/jvm/java-26-openjdk/bin/java", description: null, instances: 3 },
+  { name: "node", path: "/usr/bin/node", description: null, instances: 6 },
+  { name: "code", path: "/opt/visual-studio-code/code", description: "Visual Studio Code", instances: 14 },
+  { name: "python3.14", path: "/usr/bin/python3.14", description: null, instances: 2 },
+  { name: "Postman", path: "/opt/postman/app/Postman", description: "Postman", instances: 3 },
+  { name: "chromium", path: "/usr/lib/chromium/chromium", description: "Chromium", instances: 31 },
+  { name: "electron", path: "/usr/lib/electron39/electron", description: "Electron (shared by several apps)", instances: 9 },
+  { name: "Discord", path: "/opt/discord/Discord", description: "Discord", instances: 6 },
+  { name: "slack", path: "/usr/lib/slack/slack", description: "Slack", instances: 5 },
+  { name: "steam", path: "/home/alex/.local/share/Steam/ubuntu12_32/steam", description: "Steam", instances: 1 },
+  { name: "spotify", path: "/opt/spotify/spotify", description: "Spotify", instances: 5 },
+  { name: "obs", path: "/usr/bin/obs", description: "OBS Studio", instances: 1 },
+  { name: "foot", path: "/usr/bin/foot", description: "Foot", instances: 4 },
+  { name: "Hyprland", path: "/usr/bin/Hyprland", description: null, instances: 1 },
+  { name: "ssh", path: "/usr/bin/ssh", description: null, instances: 1 },
+];
+
+const PROCESSES = isLinux ? LINUX_PROCESSES : WINDOWS_PROCESSES;
+
+/** "webstorm64.exe" and "webstorm" are the same app. */
+const appKey = (name: string) => name.toLowerCase().replace(/\.exe$/, "").replace(/64$|3\.\d+$/, "");
+
+const THEMES: Record<string, DesktopTheme> = {
+  ember: { accent: "#be3f50", background: "#0e091d", foreground: "#14b9b5" },
+  tokyo: { accent: "#7aa2f7", background: "#1a1b26", foreground: "#a9b1d6" },
+  latte: { accent: "#1e66f5", background: "#eff1f5", foreground: "#4c4f69" },
+  mono: { accent: "#8d8d8d", background: "#0d0d0d", foreground: "#ffffff" },
+  matrix: { accent: "#00ff41", background: "#000000", foreground: "#00ff41" },
+};
+
 // ---- icons: small generated tiles that look like app icons ----
 
 const BRANDS: Record<string, [string, string, string]> = {
@@ -200,6 +242,10 @@ const BRANDS: Record<string, [string, string, string]> = {
   "com.docker.backend": ["#2496ed", "#0b3d91", "D"],
   "beekeeper studio": ["#fad83b", "#e2b100", "B"],
   chrome: ["#ea4335", "#fbbc05", "C"],
+  chromium: ["#5a8df0", "#3367d6", "C"],
+  electron: ["#2b2e3a", "#47848f", "E"],
+  foot: ["#2f2f2f", "#5f5f5f", ">_"],
+  ssh: ["#333333", "#555555", "ssh"],
   discord: ["#5865f2", "#404eed", "D"],
   slack: ["#4a154b", "#e01e5a", "S"],
   "ms-teams": ["#7b83eb", "#4b53bc", "T"],
@@ -214,8 +260,8 @@ const BRANDS: Record<string, [string, string, string]> = {
 };
 
 function iconFor(path: string): string | null {
-  const stem = basename(path).replace(/\.exe$/i, "").toLowerCase();
-  const brand = BRANDS[stem];
+  const name = basename(path);
+  const brand = BRANDS[name.replace(/\.exe$/i, "").toLowerCase()] ?? BRANDS[appKey(name)] ?? BRANDS[`${appKey(name)}64`];
   if (!brand) return null;
   const [a, b, letters] = brand;
   const size = letters.length > 2 ? 18 : letters.length === 2 ? 22 : 28;
@@ -232,24 +278,27 @@ function iconFor(path: string): string | null {
 // ---- simulated engine ----
 
 const HOSTS: Record<string, [string, number, "tcp" | "udp"][]> = {
-  "webstorm64.exe": [["api.jetbrains.ai", 443, "tcp"], ["plugins.jetbrains.com", 443, "tcp"]],
-  "goland64.exe": [["proxy.golang.org", 443, "tcp"], ["sum.golang.org", 443, "tcp"]],
-  "datagrip64.exe": [["10.8.0.12", 3306, "tcp"], ["db.internal.lan", 5432, "tcp"]],
-  "java.exe": [["repo.maven.apache.org", 443, "tcp"], ["10.8.0.20", 8080, "tcp"]],
-  "node.exe": [["registry.npmjs.org", 443, "tcp"], ["github.com", 443, "tcp"], ["10.8.0.20", 5173, "tcp"]],
-  "Code.exe": [["api.github.com", 443, "tcp"], ["marketplace.visualstudio.com", 443, "tcp"], ["copilot-proxy.githubusercontent.com", 443, "tcp"]],
-  "python.exe": [["pypi.org", 443, "tcp"], ["files.pythonhosted.org", 443, "tcp"]],
-  "com.docker.backend.exe": [["registry-1.docker.io", 443, "tcp"], ["production.cloudflare.docker.com", 443, "tcp"]],
-  "MySQLWorkbench.exe": [["10.8.0.12", 3306, "tcp"]],
-  "Beekeeper Studio.exe": [["db.internal.lan", 5432, "tcp"]],
-  "chrome.exe": [["www.youtube.com", 443, "udp"], ["mail.google.com", 443, "tcp"], ["news.ycombinator.com", 443, "tcp"]],
-  "Discord.exe": [["gateway.discord.gg", 443, "tcp"], ["162.159.130.234", 50004, "udp"]],
-  "slack.exe": [["wss-primary.slack.com", 443, "tcp"]],
-  "Spotify.exe": [["spclient.wg.spotify.com", 443, "tcp"], ["audio-ak.spotifycdn.com", 443, "tcp"]],
-  "steam.exe": [["steamcommunity.com", 443, "tcp"], ["cache4-iad1.steamcontent.com", 80, "tcp"]],
-  "ms-teams.exe": [["teams.microsoft.com", 443, "tcp"]],
-  "Postman.exe": [["api.corp.example.com", 443, "tcp"], ["postman-echo.com", 443, "tcp"]],
-  "mstsc.exe": [["build01.corp.example.com", 3389, "tcp"]],
+  "webstorm": [["api.jetbrains.ai", 443, "tcp"], ["plugins.jetbrains.com", 443, "tcp"]],
+  "goland": [["proxy.golang.org", 443, "tcp"], ["sum.golang.org", 443, "tcp"]],
+  "datagrip": [["10.8.0.12", 3306, "tcp"], ["db.internal.lan", 5432, "tcp"]],
+  "java": [["repo.maven.apache.org", 443, "tcp"], ["10.8.0.20", 8080, "tcp"]],
+  "node": [["registry.npmjs.org", 443, "tcp"], ["github.com", 443, "tcp"], ["10.8.0.20", 5173, "tcp"]],
+  "code": [["api.github.com", 443, "tcp"], ["marketplace.visualstudio.com", 443, "tcp"], ["copilot-proxy.githubusercontent.com", 443, "tcp"]],
+  "python": [["pypi.org", 443, "tcp"], ["files.pythonhosted.org", 443, "tcp"]],
+  "com.docker.backend": [["registry-1.docker.io", 443, "tcp"], ["production.cloudflare.docker.com", 443, "tcp"]],
+  "mysqlworkbench": [["10.8.0.12", 3306, "tcp"]],
+  "beekeeper studio": [["db.internal.lan", 5432, "tcp"]],
+  "chrome": [["www.youtube.com", 443, "udp"], ["mail.google.com", 443, "tcp"], ["news.ycombinator.com", 443, "tcp"]],
+  "discord": [["gateway.discord.gg", 443, "tcp"], ["162.159.130.234", 50004, "udp"]],
+  "slack": [["wss-primary.slack.com", 443, "tcp"]],
+  "spotify": [["spclient.wg.spotify.com", 443, "tcp"], ["audio-ak.spotifycdn.com", 443, "tcp"]],
+  "steam": [["steamcommunity.com", 443, "tcp"], ["cache4-iad1.steamcontent.com", 80, "tcp"]],
+  "ms-teams": [["teams.microsoft.com", 443, "tcp"]],
+  "postman": [["api.corp.example.com", 443, "tcp"], ["postman-echo.com", 443, "tcp"]],
+  "chromium": [["www.youtube.com", 443, "udp"], ["mail.google.com", 443, "tcp"]],
+  "electron": [["api.obsidian.md", 443, "tcp"]],
+  "ssh": [["build01.corp.example.com", 22, "tcp"]],
+  "mstsc": [["build01.corp.example.com", 3389, "tcp"]],
 };
 
 function routeFor(tunnel: Tunnel, path: string, host: string): Route {
@@ -391,10 +440,11 @@ export function createMockBackend(): Backend {
     lastTunnelId: tunnels.find((t) => t.name === params.get("connect"))?.id ?? "t-work",
     autoCheckUpdates: true,
     healthCheck: true,
+    followDesktopTheme: true,
   };
   const VERSION = "0.2.0";
   // `?update` pretends a newer release is out; `?update=fail` makes installing it fail.
-  const mockUpdate: UpdateInfo | null = params.has("update")
+  const mockUpdate: UpdateInfo | null = params.has("update") && params.get("update") !== "system"
     ? {
         version: "0.3.0",
         currentVersion: VERSION,
@@ -442,9 +492,9 @@ export function createMockBackend(): Backend {
   const activeTunnel = () => tunnels.find((t) => t.id === engine.tunnelId);
 
   const newConnection = (tunnel: Tunnel): Connection => {
-    const candidates = PROCESSES.filter((p) => HOSTS[p.name]);
+    const candidates = PROCESSES.filter((p) => HOSTS[appKey(p.name)]);
     const proc = candidates[Math.floor(Math.random() * candidates.length)]!;
-    const hosts = HOSTS[proc.name]!;
+    const hosts = HOSTS[appKey(proc.name)]!;
     const [host, port, network] = hosts[Math.floor(Math.random() * hosts.length)]!;
     return {
       id: crypto.randomUUID(),
@@ -551,8 +601,8 @@ export function createMockBackend(): Backend {
   };
 
   log("info", "service", "Splitwire service 0.1.0 starting");
-  log("info", "service", "Using sing-box 1.14.4 at C:\\Program Files\\Splitwire\\engine\\sing-box.exe");
-  log("info", "service", "Listening on \\\\.\\pipe\\splitwire-service");
+  log("info", "service", `Using sing-box 1.14.4 at ${isLinux ? "/usr/lib/splitwire/sing-box" : "C:\\Program Files\\Splitwire\\engine\\sing-box.exe"}`);
+  log("info", "service", `Listening on ${isLinux ? "/run/splitwire/service.sock" : "\\\\.\\pipe\\splitwire-service"}`);
 
   const backend: Backend = {
     async listTunnels() {
@@ -675,11 +725,12 @@ export function createMockBackend(): Backend {
     },
     async pickExecutable() {
       await sleep(400);
-      return { name: "Postman.exe", path: `${U}\\Postman\\Postman.exe`, description: "Postman" };
+      const { name, path, description } = PROCESSES.find((p) => p.description === "Postman")!;
+      return { name, path, description };
     },
     async pickFolder() {
       await sleep(400);
-      return `${PF}\\JetBrains`;
+      return isLinux ? "/opt/jetbrains" : JB;
     },
 
     async getSettings() {
@@ -689,6 +740,10 @@ export function createMockBackend(): Backend {
       await sleep(60);
       settings = clone(next);
       return clone(settings);
+    },
+
+    async getEnvironment() {
+      return { tiling: isLinux, updatesItself: params.get("update") !== "system", theme: THEMES[params.get("theme") ?? ""] ?? null };
     },
 
     async frontendReady() {},
@@ -740,6 +795,9 @@ export function createMockBackend(): Backend {
     async onUpdateProgress(handler) {
       progressHandlers.add(handler);
       return () => progressHandlers.delete(handler);
+    },
+    async onThemeChanged() {
+      return () => {};
     },
   };
 

@@ -22,7 +22,7 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: From the app's Logs view, or `%ProgramData%\Splitwire\logs`.
+      description: From the app's Logs view. Or on Windows, `%ProgramData%\Splitwire\logs`; on Linux, `journalctl -u splitwire`.
       render: text
   - type: input
     id: version
@@ -32,12 +32,13 @@ body:
     validations:
       required: true
   - type: input
-    id: windows
+    id: system
     attributes:
-      label: Windows version
-      placeholder: Windows 11 24H2
+      label: Operating system
+      description: On Linux, also the desktop you use.
+      placeholder: Windows 11 24H2, or Omarchy 4.0
   - type: textarea
     id: other
     attributes:
       label: Other VPN or network software installed
-      description: For example NordVPN, Tailscale, WireSock or a third-party firewall. These sometimes interfere.
+      description: For example NordVPN, Tailscale, WireSock, or a firewall such as UFW. These sometimes interfere.

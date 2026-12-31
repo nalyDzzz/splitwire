@@ -25,6 +25,7 @@ function edit(path, pattern) {
 edit("Cargo.toml", /(\[workspace\.package\][^[]*?\nversion\s*=\s*")[^"]+(")/);
 edit("apps/desktop/src-tauri/tauri.conf.json", /("version"\s*:\s*")[^"]+(")/);
 edit("apps/desktop/package.json", /("version"\s*:\s*")[^"]+(")/);
+edit("packaging/arch/PKGBUILD", /(\n_version=).+(\n)/);
 
 console.log(`\nVersion is now ${version}. Next:
   cargo check            # refreshes Cargo.lock

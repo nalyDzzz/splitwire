@@ -1,0 +1,45 @@
+[Unit]
+Description=Splitwire tunnel service
+Documentation=https://github.com/nalyDzzz/splitwire
+After=network.target dbus.socket systemd-resolved.service
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/splitwire/splitwire-service run
+# Load what a tunnel and its kill switch need while the running kernel's
+# modules are still on disk: a kernel update removes them until the next boot.
+ExecStartPre=-+/usr/bin/modprobe -a tun nf_tables nft_ct nft_socket nft_reject_inet
+# The service exits by itself once it's idle after a package update.
+Restart=always
+RestartSec=2
+# The service stops sing-box itself, so it can remove its routes. Whatever is
+# left after the timeout is killed.
+KillMode=mixed
+TimeoutStopSec=20
+RuntimeDirectory=splitwire
+WorkingDirectory=/run/splitwire
+
+# Root, but only for networking, and for seeing which app owns a connection
+# (reading other users' /proc/<pid>/exe and fd).
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

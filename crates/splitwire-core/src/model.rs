@@ -9,6 +9,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::keys;
 
+/// The operating system the engine runs on. Executable paths look different
+/// on each, so app rules match differently. A parameter rather than `cfg` so
+/// both are tested everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    Linux,
+}
+
+impl Platform {
+    pub const fn current() -> Self {
+        if cfg!(windows) {
+            Platform::Windows
+        } else {
+            Platform::Linux
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tunnel {
@@ -103,8 +122,9 @@ pub enum AppMode {
     Selected,
 }
 
-/// Where DNS lookups go. Windows resolves names for every app in one system
-/// service, so this can't be decided per app. [`Routing::domains`] are the
+/// Where DNS lookups go. The system resolves names for every app in one
+/// service (the DNS client on Windows, systemd-resolved on Linux), so this
+/// can't be decided per app. [`Routing::domains`] are the
 /// exception: they always use the tunnel's DNS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -130,9 +150,9 @@ pub struct AppRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AppRuleKind {
-    /// Exact executable name, e.g. `node.exe` (the `.exe` is optional).
+    /// Exact executable name, e.g. `node.exe` or `node` (`.exe` is optional).
     Name,
-    /// Exact executable path, e.g. `C:\Tools\node.exe`.
+    /// Exact executable path, e.g. `C:\Tools\node.exe` or `/usr/bin/node`.
     Path,
     /// Every executable inside a folder, including subfolders.
     Folder,
@@ -145,29 +165,40 @@ impl AppRule {
         Self { kind: AppRuleKind::Name, value: value.into(), path_hint: None }
     }
 
-    /// Regular expression (Go RE2 syntax) matched case-insensitively against
-    /// the full process path, as sing-box's `process_path_regex` expects.
-    pub fn to_path_regex(&self) -> String {
-        let value = normalize_rule_value(self.kind, &self.value);
-        match self.kind {
-            AppRuleKind::Name => {
-                let stem = strip_exe(&value);
-                format!(r"(?i)(?:^|\\){}\.exe$", escape_regex(stem))
-            }
-            AppRuleKind::Path => format!(r"(?i)^{}$", escape_regex(&value)),
-            AppRuleKind::Folder => format!(r"(?i)^{}\\", escape_regex(&value)),
-            AppRuleKind::Keyword => format!(r"(?i)(?:^|\\)[^\\]*{}[^\\]*$", escape_regex(&value)),
+    /// Regular expression (Go RE2 syntax) matched against the full process
+    /// path, as sing-box's `process_path_regex` expects.
+    ///
+    /// Windows paths match case-insensitively. On Linux, paths and folders are
+    /// case-sensitive like the file system, but names and keywords aren't, so
+    /// "firefox" and "Firefox" both work.
+    pub fn to_path_regex(&self, platform: Platform) -> String {
+        let value = escape_regex(&normalize_rule_value(platform, self.kind, &self.value));
+        match (platform, self.kind) {
+            (Platform::Windows, AppRuleKind::Name) => format!(r"(?i)(?:^|\\){value}\.exe$"),
+            (Platform::Windows, AppRuleKind::Path) => format!(r"(?i)^{value}$"),
+            (Platform::Windows, AppRuleKind::Folder) => format!(r"(?i)^{value}\\"),
+            (Platform::Windows, AppRuleKind::Keyword) => format!(r"(?i)(?:^|\\)[^\\]*{value}[^\\]*$"),
+            // Linux adds " (deleted)" to the path of a running program whose
+            // file was replaced, which every package update does. Its rules
+            // must keep matching until it's restarted.
+            (Platform::Linux, AppRuleKind::Name) => format!(r"(?i)(?:^|/){value}(?: \(deleted\))?$"),
+            (Platform::Linux, AppRuleKind::Path) => format!(r"^{value}(?: \(deleted\))?$"),
+            (Platform::Linux, AppRuleKind::Folder) => format!(r"^{value}/"),
+            (Platform::Linux, AppRuleKind::Keyword) => format!(r"(?i)(?:^|/)[^/]*{value}[^/]*$"),
         }
     }
 
-    /// Whether two rules match the same thing (case-insensitive).
+    /// Whether two rules match the same thing.
     pub fn same_target(&self, other: &AppRule) -> bool {
+        let platform = Platform::current();
+        let a = normalize_rule_value(platform, self.kind, &self.value);
+        let b = normalize_rule_value(platform, other.kind, &other.value);
+        let location = matches!(self.kind, AppRuleKind::Path | AppRuleKind::Folder);
         self.kind == other.kind
-            && normalize_rule_value(self.kind, &self.value)
-                .eq_ignore_ascii_case(&normalize_rule_value(other.kind, &other.value))
+            && if platform == Platform::Linux && location { a == b } else { a.eq_ignore_ascii_case(&b) }
     }
 
-    fn validate(&self, field: &str, errors: &mut Vec<ValidationError>) {
+    fn validate(&self, platform: Platform, field: &str, errors: &mut Vec<ValidationError>) {
         let value = self.value.trim();
         if value.is_empty() {
             errors.push(ValidationError::new(field, "App rule is empty"));
@@ -184,21 +215,30 @@ impl AppRule {
             AppRuleKind::Name | AppRuleKind::Keyword if has_separator => errors.push(
                 ValidationError::new(field, "Use a path or folder rule to match by location"),
             ),
-            AppRuleKind::Path | AppRuleKind::Folder if !looks_absolute(value) => errors.push(
-                ValidationError::new(field, "Path must be absolute, like C:\\Program Files\\App"),
-            ),
+            AppRuleKind::Path | AppRuleKind::Folder if !looks_absolute(platform, value) => {
+                errors.push(ValidationError::new(
+                    field,
+                    match platform {
+                        Platform::Windows => "Path must be absolute, like C:\\Program Files\\App",
+                        Platform::Linux => "Path must be absolute, like /opt/app",
+                    },
+                ))
+            }
             _ => {}
         }
     }
 }
 
-fn normalize_rule_value(kind: AppRuleKind, value: &str) -> String {
+fn normalize_rule_value(platform: Platform, kind: AppRuleKind, value: &str) -> String {
     let value = value.trim();
-    match kind {
-        AppRuleKind::Path | AppRuleKind::Folder => {
+    match (platform, kind) {
+        (Platform::Windows, AppRuleKind::Path | AppRuleKind::Folder) => {
             value.replace('/', "\\").trim_end_matches('\\').to_string()
         }
-        AppRuleKind::Name | AppRuleKind::Keyword => value.to_string(),
+        (Platform::Linux, AppRuleKind::Path | AppRuleKind::Folder) => value.trim_end_matches('/').to_string(),
+        // On Linux too, so tunnels exported on Windows keep working.
+        (_, AppRuleKind::Name) => strip_exe(value).to_string(),
+        (_, AppRuleKind::Keyword) => value.to_string(),
     }
 }
 
@@ -211,7 +251,10 @@ fn strip_exe(name: &str) -> &str {
     }
 }
 
-fn looks_absolute(path: &str) -> bool {
+fn looks_absolute(platform: Platform, path: &str) -> bool {
+    if platform == Platform::Linux {
+        return path.starts_with('/');
+    }
     let bytes = path.as_bytes();
     let drive = bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
@@ -355,6 +398,7 @@ impl Tunnel {
     }
 
     pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        let platform = Platform::current();
         let mut errors = Vec::new();
         let err = |errors: &mut Vec<ValidationError>, field: &str, message: &str| {
             errors.push(ValidationError::new(field, message))
@@ -394,10 +438,10 @@ impl Tunnel {
         }
 
         for (i, rule) in self.routing.apps.iter().enumerate() {
-            rule.validate(&format!("routing.apps.{i}"), &mut errors);
+            rule.validate(platform, &format!("routing.apps.{i}"), &mut errors);
         }
         for (i, rule) in self.routing.bypass_apps.iter().enumerate() {
-            rule.validate(&format!("routing.bypassApps.{i}"), &mut errors);
+            rule.validate(platform, &format!("routing.bypassApps.{i}"), &mut errors);
         }
         for (i, host) in self.routing.bypass_hosts.iter().enumerate() {
             if let Err(message) = check_host(host) {
@@ -425,10 +469,10 @@ mod tests {
     #[test]
     fn name_rule_regex_matches_exe_name_only() {
         let rule = AppRule::name("node");
-        assert_eq!(rule.to_path_regex(), r"(?i)(?:^|\\)node\.exe$");
-        assert_eq!(AppRule::name("Node.EXE").to_path_regex(), r"(?i)(?:^|\\)Node\.exe$");
+        assert_eq!(rule.to_path_regex(Platform::Windows), r"(?i)(?:^|\\)node\.exe$");
+        assert_eq!(AppRule::name("Node.EXE").to_path_regex(Platform::Windows), r"(?i)(?:^|\\)Node\.exe$");
         assert_eq!(
-            AppRule::name("Beekeeper Studio").to_path_regex(),
+            AppRule::name("Beekeeper Studio").to_path_regex(Platform::Windows),
             r"(?i)(?:^|\\)Beekeeper Studio\.exe$"
         );
     }
@@ -436,20 +480,39 @@ mod tests {
     #[test]
     fn path_and_folder_rules_escape_and_normalize() {
         let path = AppRule { kind: AppRuleKind::Path, value: "C:/Tools (x86)/a+b.exe".into(), path_hint: None };
-        assert_eq!(path.to_path_regex(), r"(?i)^C:\\Tools \(x86\)\\a\+b\.exe$");
+        assert_eq!(path.to_path_regex(Platform::Windows), r"(?i)^C:\\Tools \(x86\)\\a\+b\.exe$");
 
         let folder = AppRule { kind: AppRuleKind::Folder, value: r"C:\Program Files\JetBrains\".into(), path_hint: None };
-        assert_eq!(folder.to_path_regex(), r"(?i)^C:\\Program Files\\JetBrains\\");
+        assert_eq!(folder.to_path_regex(Platform::Windows), r"(?i)^C:\\Program Files\\JetBrains\\");
 
         let keyword = AppRule { kind: AppRuleKind::Keyword, value: "docker".into(), path_hint: None };
-        assert_eq!(keyword.to_path_regex(), r"(?i)(?:^|\\)[^\\]*docker[^\\]*$");
+        assert_eq!(keyword.to_path_regex(Platform::Windows), r"(?i)(?:^|\\)[^\\]*docker[^\\]*$");
     }
 
     #[test]
-    fn same_target_ignores_case_and_trailing_slash() {
-        let a = AppRule { kind: AppRuleKind::Folder, value: r"C:\Apps\".into(), path_hint: None };
-        let b = AppRule { kind: AppRuleKind::Folder, value: "c:/apps".into(), path_hint: None };
-        assert!(a.same_target(&b));
+    fn linux_rules_match_linux_paths() {
+        let regex = |kind, value: &str| AppRule { kind, value: value.into(), path_hint: None }.to_path_regex(Platform::Linux);
+        assert_eq!(regex(AppRuleKind::Name, "node"), r"(?i)(?:^|/)node(?: \(deleted\))?$");
+        // From a tunnel exported on Windows.
+        assert_eq!(regex(AppRuleKind::Name, "chrome.exe"), r"(?i)(?:^|/)chrome(?: \(deleted\))?$");
+        assert_eq!(regex(AppRuleKind::Path, "/opt/a+b/run"), r"^/opt/a\+b/run(?: \(deleted\))?$");
+        assert_eq!(regex(AppRuleKind::Folder, "/opt/JetBrains/"), "^/opt/JetBrains/");
+        assert_eq!(regex(AppRuleKind::Keyword, "docker"), "(?i)(?:^|/)[^/]*docker[^/]*$");
+        assert!(looks_absolute(Platform::Linux, "/usr/bin/node"));
+        assert!(!looks_absolute(Platform::Linux, "~/bin/node"));
+        assert!(!looks_absolute(Platform::Linux, r"C:\Tools\node.exe"));
+    }
+
+    #[test]
+    fn same_target_ignores_trailing_slash_and_case_where_the_system_does() {
+        let folder = |value: &str| AppRule { kind: AppRuleKind::Folder, value: value.into(), path_hint: None };
+        if cfg!(windows) {
+            assert!(folder(r"C:\Apps\").same_target(&folder("c:/apps")));
+        } else {
+            assert!(folder("/opt/apps/").same_target(&folder("/opt/apps")));
+            assert!(!folder("/opt/Apps").same_target(&folder("/opt/apps")));
+        }
+        assert!(AppRule::name("Node.exe").same_target(&AppRule::name("node")));
         assert!(!AppRule::name("node").same_target(&AppRule::name("python")));
     }
 

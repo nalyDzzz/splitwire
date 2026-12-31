@@ -4,13 +4,15 @@
 //! `EngineMode::Blocked`). But when it stops on its own, its virtual adapter
 //! and routes vanish with it, and until a new engine is up, apps would
 //! connect over the normal network. During those seconds the service blocks
-//! everything with the Windows Filtering Platform, except loopback, DHCP, and
-//! sing-box started by the service (so it can start). The block is a veto, so
-//! permits from other software can't open holes in it.
+//! everything, except loopback, DHCP, and sing-box started by the service (so
+//! it can start). It uses the Windows Filtering Platform, or nftables on
+//! Linux. The block is a veto, so permits from other software can't open
+//! holes in it.
 //!
-//! The filters live in a dynamic WFP session: Windows removes them when the
-//! session closes, including when the service exits or crashes, so a bug here
-//! can't leave the machine offline.
+//! The filters live in a dynamic WFP session, or an nftables table owned by
+//! the service's connection: the system removes them when that closes,
+//! including when the service exits or crashes, so a bug here can't leave the
+//! machine offline.
 
 use std::path::PathBuf;
 
@@ -19,27 +21,82 @@ pub trait Firewall: Send + Sync {
     fn block_all(&self) -> anyhow::Result<Box<dyn Send>>;
 }
 
-/// The real thing, backed by the Windows Filtering Platform.
-pub struct Wfp {
+/// The real thing, backed by the system's packet filter.
+pub struct SystemFirewall {
+    #[cfg_attr(not(windows), allow(dead_code))]
     sing_box: PathBuf,
 }
 
-impl Wfp {
+impl SystemFirewall {
     pub fn new(sing_box: PathBuf) -> Self {
         Self { sing_box }
     }
 }
 
-impl Firewall for Wfp {
+impl Firewall for SystemFirewall {
     #[cfg(windows)]
     fn block_all(&self) -> anyhow::Result<Box<dyn Send>> {
         Ok(Box::new(wfp::Block::engage(&self.sing_box)?))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     fn block_all(&self) -> anyhow::Result<Box<dyn Send>> {
-        let _ = &self.sing_box;
-        anyhow::bail!("blocking traffic is only supported on Windows")
+        Ok(Box::new(nft::Block::engage(&crate::linux::control_group()?)?))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod nft {
+    use crate::linux::Nftables;
+
+    const TABLE: &str = "splitwire_kill_switch";
+
+    /// Lifts the block when dropped. If the service dies first, the kernel
+    /// does, as the connection that owns the table closes.
+    pub struct Block(Nftables);
+
+    impl Drop for Block {
+        fn drop(&mut self) {
+            if let Err(error) = self.0.run(&format!("delete table inet {TABLE}")) {
+                tracing::error!("lifting the kill switch's block: {error:#}");
+            }
+        }
+    }
+
+    impl Block {
+        pub fn engage(control_group: &str) -> anyhow::Result<Self> {
+            let mut nft = Nftables::open()?;
+            nft.run(&rules(control_group))?;
+            Ok(Self(nft))
+        }
+    }
+
+    /// The engine is recognized by the control group it shares with the
+    /// service: no other program can join that without being root.
+    ///
+    /// Replies to IPv6 neighbours keep the network itself up. New connections
+    /// are refused rather than dropped, so apps fail at once instead of
+    /// hanging; open ones are dropped, so they survive if the tunnel is quick.
+    pub fn rules(control_group: &str) -> String {
+        let level = control_group.split('/').count();
+        format!(
+            r#"table inet {TABLE} {{
+    flags owner;
+    chain output {{
+        type filter hook output priority filter; policy drop;
+        oifname "lo" accept
+        socket cgroupv2 level {level} "{control_group}" accept
+        udp sport 68 udp dport 67 accept
+        udp sport 546 udp dport 547 accept
+        icmpv6 type {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert }} accept
+        ct state new reject with icmpx type admin-prohibited
+    }}
+    chain forward {{
+        type filter hook forward priority filter; policy drop;
+    }}
+}}
+"#
+        )
     }
 }
 
@@ -310,7 +367,7 @@ mod wfp {
     }
 }
 
-/// Stands in for WFP in tests: records whether a block is in place.
+/// Stands in for the real firewall in tests: records whether a block is in place.
 #[cfg(test)]
 pub mod fake {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -395,7 +452,7 @@ mod tests {
         wait_for_port(socks_port);
 
         let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let block = Wfp::new(sing_box).block_all().expect("engaging the block");
+        let block = SystemFirewall::new(sing_box).block_all().expect("engaging the block");
         let others_blocked = !reachable();
         let loopback_open = TcpStream::connect(local.local_addr().unwrap()).is_ok();
         let engine_out = try_socks_connect(socks_port, outside);

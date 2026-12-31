@@ -210,7 +210,7 @@ export function WireGuardEditor({ tunnel }: { tunnel: Tunnel }) {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 16 }}
             transition={{ type: "spring", duration: 0.3, bounce: 0.1 }}
-            className="sticky bottom-4 z-10 flex items-center justify-between gap-4 rounded-xl border border-rule-2 bg-plate-2/95 px-4 py-2.5 shadow-[0_18px_40px_-12px_rgba(0,0,0,.8)] backdrop-blur"
+            className="sticky bottom-4 z-10 flex items-center justify-between gap-4 rounded-xl border border-rule-2 bg-plate-2/95 px-4 py-2.5 shadow-[0_18px_40px_-12px_var(--color-shade)] backdrop-blur"
           >
             <span className="text-sm text-ink-2">
               {live ? "Unsaved changes. Saving takes effect when you reconnect." : "Unsaved changes"}

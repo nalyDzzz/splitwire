@@ -16,7 +16,7 @@ use splitwire_core::ipc::{
     Blocking, ConnectOptions, ConnectionState, Connection, EngineStatus, Health, LogEntry, LogLevel, LogSource,
     Reconnect, Route, RouteTraffic, Traffic,
 };
-use splitwire_core::model::{normalize_domain, AppMode, Tunnel};
+use splitwire_core::model::{normalize_domain, AppMode, Platform, Tunnel};
 use splitwire_core::now_ms;
 use splitwire_core::singbox::{self, EngineMode, EngineOptions, TUNNEL_TAG};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -25,8 +25,9 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::clash::{ClashApi, Snapshot};
-use crate::firewall::{Firewall, Wfp};
+use crate::firewall::{Firewall, SystemFirewall};
 use crate::logs::{parse_engine_line, LogBuffer};
+use crate::os;
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -136,6 +137,10 @@ struct Running {
     tasks: Vec<JoinHandle<()>>,
     #[cfg(windows)]
     _job: crate::win::KillOnCloseJob,
+    #[cfg(target_os = "linux")]
+    _direct_routes: Option<os::DirectRoutes>,
+    #[cfg(target_os = "linux")]
+    _net: Option<os::KillSwitchNet>,
 }
 
 /// The task that keeps a connected tunnel up.
@@ -162,7 +167,7 @@ impl Session {
 
 impl Engine {
     pub fn new(sing_box: PathBuf) -> Self {
-        let firewall = Box::new(Wfp::new(sing_box.clone()));
+        let firewall = Box::new(SystemFirewall::new(sing_box.clone()));
         Self::with_parts(sing_box, firewall, RetryPolicy::default())
     }
 
@@ -210,11 +215,14 @@ impl Engine {
     /// Starts `tunnel`, replacing any running one. A failure here is
     /// reported, not retried; once the tunnel is up, drops are retried until
     /// [`Engine::disconnect`].
-    pub async fn connect(&self, tunnel: Tunnel, options: ConnectOptions) -> Result<(), String> {
+    #[cfg_attr(windows, allow(unused_mut))]
+    pub async fn connect(&self, mut tunnel: Tunnel, options: ConnectOptions) -> Result<(), String> {
         if let Err(errors) = tunnel.validate() {
             let message = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
             return Err(format!("Invalid tunnel: {message}"));
         }
+        #[cfg(target_os = "linux")]
+        os::follow_launchers(&mut tunnel);
 
         let mut control = self.control.lock().await;
         if let Some(session) = control.take() {
@@ -277,8 +285,7 @@ impl Engine {
         session.stop().await;
         // Answers from the tunnel's DNS, like internal addresses for names
         // that resolve differently outside, would otherwise linger.
-        #[cfg(windows)]
-        crate::win::flush_dns_cache();
+        os::flush_dns_cache().await;
         self.core.set_status(|s| *s = EngineStatus::disconnected());
         self.core.logs.info("Disconnected");
     }
@@ -501,6 +508,7 @@ impl Core {
         }
         let options = EngineOptions {
             mode,
+            platform: Platform::current(),
             interface_name: TUN_INTERFACE_NAME.to_string(),
             api_listen,
             api_secret: api_secret.clone(),
@@ -508,6 +516,10 @@ impl Core {
             host_ipv6,
             peer_address,
             bypass_addresses: bypass_addresses.to_vec(),
+            #[cfg(windows)]
+            hijack_dns: Vec::new(),
+            #[cfg(target_os = "linux")]
+            hijack_dns: os::plain_dns_servers(),
         };
         #[allow(unused_mut)]
         let mut config = singbox::build_config(tunnel, &options).map_err(|e| anyhow!(e))?;
@@ -524,6 +536,24 @@ impl Core {
 
         #[cfg(windows)]
         let job = crate::win::KillOnCloseJob::new()?;
+        // Tests run without an adapter, and mustn't touch the machine's routes.
+        #[cfg(target_os = "linux")]
+        let direct_routes = if cfg!(test) {
+            None
+        } else {
+            let nets = singbox::bypass_nets(tunnel, bypass_addresses);
+            os::DirectRoutes::add(&nets, &options.hijack_dns)
+                .inspect_err(|error| self.logs.warn(format!("Direct destinations go through the adapter: {error:#}")))
+                .ok()
+        };
+        #[cfg(target_os = "linux")]
+        let net = if cfg!(test) || !tunnel.routing.kill_switch {
+            None
+        } else {
+            os::KillSwitchNet::spread()
+                .inspect_err(|error| self.logs.warn(format!("Kill switch may let traffic out in the instant the engine stops: {error:#}")))
+                .ok()
+        };
 
         let mut command = Command::new(&self.sing_box);
         // The config is passed on stdin so private keys never touch disk.
@@ -539,6 +569,8 @@ impl Core {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             command.creation_flags(CREATE_NEW_PROCESS_GROUP);
         }
+        #[cfg(target_os = "linux")]
+        os::exit_with_service(command.as_std_mut());
 
         let log_start = self.logs.last_seq();
         let mut child = command.spawn().with_context(|| format!("couldn't start {}", self.sing_box.display()))?;
@@ -579,6 +611,10 @@ impl Core {
             tasks: Vec::new(),
             #[cfg(windows)]
             _job: job,
+            #[cfg(target_os = "linux")]
+            _direct_routes: direct_routes,
+            #[cfg(target_os = "linux")]
+            _net: net,
         };
 
         let outcome = tokio::time::timeout(START_TIMEOUT, async {
@@ -592,7 +628,11 @@ impl Core {
         match outcome {
             Ok(Ok(())) => {
                 running.started = Instant::now();
-                // Names Windows looked up before this engine was up never
+                #[cfg(target_os = "linux")]
+                if !os::wait_for_dns(TUN_INTERFACE_NAME).await {
+                    self.logs.warn("systemd-resolved isn't sending DNS lookups to the tunnel adapter; tunnel domains and tunnel DNS may not work");
+                }
+                // Names the system looked up before this engine was up never
                 // went through it, so it can't tell which domain their
                 // addresses belong to, and lookups meant for the tunnel's DNS
                 // were answered elsewhere. Make apps look them up again. The
@@ -601,12 +641,9 @@ impl Core {
                 // so nothing connects with a stale address in between. It
                 // skips it otherwise: it may refuse every lookup, and cached
                 // names keep Always direct apps working.
-                #[cfg(windows)]
-                {
-                    let blocks_domains = tunnel.routing.app_mode == AppMode::Selected && !tunnel.routing.domains.is_empty();
-                    if (mode == EngineMode::Tunnel || blocks_domains) && !crate::win::flush_dns_cache() {
-                        self.logs.warn("Couldn't clear the Windows DNS cache; names looked up earlier may not route as set up until they expire");
-                    }
+                let blocks_domains = tunnel.routing.app_mode == AppMode::Selected && !tunnel.routing.domains.is_empty();
+                if (mode == EngineMode::Tunnel || blocks_domains) && !os::flush_dns_cache().await {
+                    self.logs.warn("Couldn't clear the system's DNS cache; names looked up earlier may not route as set up until they expire");
                 }
                 if mode == EngineMode::Tunnel {
                     let api = ClashApi::new(api_listen, &api_secret);
@@ -649,18 +686,12 @@ impl Core {
             return;
         }
 
-        #[cfg(windows)]
-        let asked = match crate::win::send_ctrl_break(running.pid) {
+        let asked = match os::terminate(running.pid) {
             Ok(()) => true,
             Err(error) => {
                 tracing::debug!("graceful stop unavailable: {error:#}");
                 false
             }
-        };
-        #[cfg(not(windows))]
-        let asked = {
-            let _ = running.pid;
-            false
         };
 
         let exited = asked && tokio::time::timeout(STOP_TIMEOUT, running.exited.wait_for(|e| *e)).await.is_ok();
@@ -1172,6 +1203,19 @@ fn explain_start_error(raw: &str) -> String {
                 administrator rights: install it from Settings, or run `splitwire-service run` in an \
                 elevated terminal."
             .into();
+    }
+    if cfg!(target_os = "linux") && raw.contains("tun") {
+        if raw.contains("operation not permitted") || raw.contains("permission denied") {
+            return "The service isn't allowed to create the virtual network adapter. It has to run as root: \
+                    install it from Settings, or run `sudo splitwire-service run`."
+                .into();
+        }
+        // A kernel update removes the running kernel's modules.
+        if raw.contains("no such device") || raw.contains("no such file or directory") {
+            return "The kernel can't create a virtual network adapter (its tun module isn't available). If the \
+                    system was just updated, restart the computer and try again."
+                .into();
+        }
     }
     raw.to_string()
 }

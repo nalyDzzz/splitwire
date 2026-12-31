@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 
 import { api, errorMessage } from "@/lib/api";
 import { plural } from "@/lib/format";
+import { isLinux } from "@/lib/platform";
 import type { ImportedTunnel } from "@/lib/types";
 import { useStore } from "@/store";
 
@@ -107,10 +108,12 @@ export function ImportDialog() {
               className="h-56 w-full resize-none rounded-xl border border-rule bg-sunk p-3 font-mono text-xs leading-relaxed text-ink outline-none focus:border-lamp/60"
             />
           </Field>
-          <p className="text-xs text-ink-3">
-            Coming from TunnlTo? It keeps the tunnel you last used at{" "}
-            <span className="selectable font-mono text-ink-2">%LOCALAPPDATA%\TunnlTo\tunnel.conf</span>.
-          </p>
+          {!isLinux && (
+            <p className="text-xs text-ink-3">
+              Coming from TunnlTo? It keeps the tunnel you last used at{" "}
+              <span className="selectable font-mono text-ink-2">%LOCALAPPDATA%\TunnlTo\tunnel.conf</span>.
+            </p>
+          )}
         </div>
       </Modal>
     );
@@ -174,7 +177,7 @@ export function ImportDialog() {
         )}
 
         {saveErrors.filter((e) => e.field !== "name").length > 0 && (
-          <div className="rounded-xl border border-signal/30 bg-signal-deep/50 p-3.5 text-xs text-[#ffb3ab]">
+          <div className="rounded-xl border border-signal/30 bg-signal-deep/50 p-3.5 text-xs text-signal-2">
             <p className="font-medium">This config can't be added yet. Fix these, then import it again:</p>
             <ul className="mt-1.5 list-disc pl-5">
               {saveErrors

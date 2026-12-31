@@ -5,7 +5,7 @@ import { Copy, Minus, Square, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { formatRate } from "@/lib/format";
-import { useEngine } from "@/store";
+import { useEngine, useStore } from "@/store";
 
 import { Mark } from "./Mark";
 import { Lamp } from "./ui";
@@ -15,6 +15,7 @@ const win = () => getCurrentWindow();
 
 export function TitleBar() {
   const engine = useEngine();
+  const tiling = useStore((s) => s.environment.tiling);
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -65,19 +66,23 @@ export function TitleBar() {
       )}
 
       <div className="ml-auto flex h-full">
-        <WindowButton label="Minimize" onClick={() => inTauri && void win().minimize()}>
-          <Minus size={15} strokeWidth={1.5} />
-        </WindowButton>
-        <WindowButton
-          label={maximized ? "Restore" : "Maximize"}
-          onClick={() => inTauri && void win().toggleMaximize()}
-        >
-          {maximized ? (
-            <Copy size={12} strokeWidth={1.5} className="-scale-x-100" />
-          ) : (
-            <Square size={12} strokeWidth={1.5} />
-          )}
-        </WindowButton>
+        {!tiling && (
+          <>
+            <WindowButton label="Minimize" onClick={() => inTauri && void win().minimize()}>
+              <Minus size={15} strokeWidth={1.5} />
+            </WindowButton>
+            <WindowButton
+              label={maximized ? "Restore" : "Maximize"}
+              onClick={() => inTauri && void win().toggleMaximize()}
+            >
+              {maximized ? (
+                <Copy size={12} strokeWidth={1.5} className="-scale-x-100" />
+              ) : (
+                <Square size={12} strokeWidth={1.5} />
+              )}
+            </WindowButton>
+          </>
+        )}
         <WindowButton label="Close" danger onClick={() => inTauri && void win().close()}>
           <X size={16} strokeWidth={1.5} />
         </WindowButton>

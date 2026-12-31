@@ -4,6 +4,7 @@ import { CircleArrowUp, ClipboardPaste, FileUp, Plus, ScrollText, Settings2, Spa
 import { useState, type ReactNode } from "react";
 
 import { api, errorMessage } from "@/lib/api";
+import { isLinux } from "@/lib/platform";
 import type { ServiceStatus } from "@/lib/types";
 import { useEngine, useStore } from "@/store";
 
@@ -148,7 +149,7 @@ function TunnelGlyph({ state }: { state: string | null }) {
         strokeWidth="1.6"
         strokeLinecap="round"
         className={setting ? "anim-route-set" : undefined}
-        style={lit ? { filter: "drop-shadow(0 0 3px rgba(255,174,52,.8))" } : undefined}
+        style={lit ? { filter: "drop-shadow(0 0 3px color-mix(in srgb,var(--color-lamp) 80%,transparent))" } : undefined}
       />
       <circle cx="8" cy="14" r="1.8" fill="var(--color-sunk)" stroke="var(--color-ink-3)" strokeWidth="1.2" />
     </svg>
@@ -187,7 +188,7 @@ function ServiceHealth({ service, onClick }: { service: ServiceStatus | null; on
     : service.kind === "running"
       ? (["go", "Service running"] as const)
       : service.kind === "notInstalled"
-        ? (["off", "Service not installed"] as const)
+        ? (["off", isLinux ? "Service not turned on" : "Service not installed"] as const)
         : service.kind === "stopped"
           ? (["off", "Service stopped"] as const)
           : (["signal", "Service unreachable"] as const);
@@ -243,7 +244,7 @@ function AddMenu() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -4, scale: 0.98 }}
             transition={{ duration: 0.12 }}
-            className="absolute top-8 left-0 z-30 w-56 origin-top-left rounded-xl border border-rule-2 bg-plate-2 p-1 shadow-[0_18px_50px_-12px_rgba(0,0,0,.8)]"
+            className="absolute top-8 left-0 z-30 w-56 origin-top-left rounded-xl border border-rule-2 bg-plate-2 p-1 shadow-[0_18px_50px_-12px_var(--color-shade)]"
           >
             <MenuItem icon={<FileUp size={15} />} label="Import .conf file" onClick={importFile} />
             <MenuItem

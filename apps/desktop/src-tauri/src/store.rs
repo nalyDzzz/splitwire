@@ -2,6 +2,7 @@
 //!
 //! Tunnels contain private keys, so on Windows the file is encrypted with
 //! DPAPI for the current user (the same approach as WireGuard for Windows).
+//! On Linux only the user can read the files, like SSH keys.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,8 @@ pub struct Settings {
     pub auto_check_updates: bool,
     /// Probe the tunnel by fetching a test page through it.
     pub health_check: bool,
+    /// Take the colors of the desktop's theme, on Omarchy.
+    pub follow_desktop_theme: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +40,7 @@ impl Default for Settings {
             last_tunnel_id: None,
             auto_check_updates: true,
             health_check: true,
+            follow_desktop_theme: true,
         }
     }
 }
@@ -61,7 +65,7 @@ pub struct Store {
 
 impl Store {
     pub fn load(dir: PathBuf) -> anyhow::Result<Self> {
-        fs::create_dir_all(&dir).with_context(|| format!("can't create {}", dir.display()))?;
+        create_private_dir(&dir).with_context(|| format!("can't create {}", dir.display()))?;
 
         let tunnels = match fs::read(dir.join(TUNNELS_FILE)) {
             Ok(bytes) => {
@@ -94,6 +98,7 @@ impl Store {
 
     pub fn remove(&mut self, id: &str) -> anyhow::Result<()> {
         self.tunnels.retain(|t| t.id != id);
+        self.sync_last_tunnel();
         if self.settings.last_tunnel_id.as_deref() == Some(id) {
             self.settings.last_tunnel_id = None;
             self.save_settings()?;
@@ -108,6 +113,22 @@ impl Store {
 
     pub fn save_settings(&self) -> anyhow::Result<()> {
         write_atomic(&self.dir.join(SETTINGS_FILE), &serde_json::to_vec_pretty(&self.settings)?)
+    }
+
+    /// Picks up the tunnel used last from disk: `splitwire connect` in a
+    /// terminal changes it while the app runs.
+    pub fn sync_last_tunnel(&mut self) {
+        let saved = fs::read(self.dir.join(SETTINGS_FILE)).ok().and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok());
+        if let Some(saved) = saved {
+            self.settings.last_tunnel_id = saved.last_tunnel_id;
+        }
+    }
+
+    /// Changes the settings a person can edit. The tunnel used last isn't one.
+    pub fn update_settings(&mut self, settings: Settings) -> anyhow::Result<()> {
+        self.sync_last_tunnel();
+        self.settings = Settings { last_tunnel_id: self.settings.last_tunnel_id.take(), ..settings };
+        self.save_settings()
     }
 
     /// Remembers a tunnel to reconnect once the updated app starts.
@@ -125,11 +146,39 @@ impl Store {
     }
 }
 
+/// Creates the folder, which only the user can open.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Writes a file that holds secrets: on Linux, only the user can read it. (On
+/// Windows, the user's folders already work that way.)
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        // The mode above only applies to new files.
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    std::io::Write::write_all(&mut file, bytes)
+}
+
 /// Writes to a temp file and renames it over the target, so a crash can't
 /// leave a half-written file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).with_context(|| format!("can't write {}", tmp.display()))?;
+    write_private(&tmp, bytes).with_context(|| format!("can't write {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("can't replace {}", path.display()))
 }
 
@@ -170,6 +219,8 @@ mod protect {
     }
 }
 
+/// Other systems have nothing like DPAPI that's always there: a desktop
+/// keyring may be missing, or locked when the app starts with the session.
 #[cfg(not(windows))]
 mod protect {
     pub fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -203,6 +254,13 @@ mod tests {
             assert!(!String::from_utf8_lossy(&raw).contains(&tunnel.interface.private_key));
         }
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&dir), mode(&dir.join(TUNNELS_FILE))), (0o700, 0o600));
+        }
+
         let reloaded = Store::load(dir.clone()).unwrap();
         assert_eq!(reloaded.tunnels, vec![tunnel]);
 
@@ -211,6 +269,32 @@ mod tests {
         reloaded.set_resume("abc").unwrap();
         assert_eq!(reloaded.take_resume().as_deref(), Some("abc"));
         assert_eq!(reloaded.take_resume(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn follows_the_tunnel_another_process_used_last() {
+        let dir = std::env::temp_dir().join(format!("splitwire-last-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut app = Store::load(dir.clone()).unwrap();
+        app.settings.last_tunnel_id = Some("a".into());
+        app.save_settings().unwrap();
+        let from_window = app.settings.clone();
+
+        let mut cli = Store::load(dir.clone()).unwrap();
+        cli.settings.last_tunnel_id = Some("b".into());
+        cli.save_settings().unwrap();
+
+        // The window still thinks it's "a" when it saves an unrelated change.
+        app.update_settings(Settings { close_to_tray: false, ..from_window }).unwrap();
+        assert_eq!(app.settings.last_tunnel_id.as_deref(), Some("b"));
+        let saved = Store::load(dir.clone()).unwrap().settings;
+        assert_eq!((saved.last_tunnel_id.as_deref(), saved.close_to_tray), (Some("b"), false));
+
+        cli.settings.last_tunnel_id = Some("c".into());
+        cli.save_settings().unwrap();
+        app.sync_last_tunnel();
+        assert_eq!(app.settings.last_tunnel_id.as_deref(), Some("c"));
         let _ = fs::remove_dir_all(&dir);
     }
 

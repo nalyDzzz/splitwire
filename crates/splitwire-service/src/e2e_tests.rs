@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use splitwire_core::ipc::{Blocking, ConnectOptions, ConnectionState, Route};
 use splitwire_core::keys;
-use splitwire_core::model::{AppMode, DnsMode, Interface, Peer, Routing, Tunnel};
+use splitwire_core::model::{AppMode, DnsMode, Interface, Peer, Platform, Routing, Tunnel};
 use splitwire_core::singbox::{build_config, EngineMode, EngineOptions, TUNNEL_TAG};
 
 use crate::clash::ClashApi;
@@ -270,7 +270,17 @@ fn first_a_record(msg: &[u8]) -> Option<Ipv4Addr> {
 }
 
 fn kill_process(pid: u32) {
-    let status = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).stdout(Stdio::null()).status().unwrap();
+    let pid_arg = pid.to_string();
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new("taskkill");
+        command.args(["/F", "/PID", &pid_arg]);
+        command
+    } else {
+        let mut command = Command::new("kill");
+        command.args(["-9", &pid_arg]);
+        command
+    };
+    let status = command.stdout(Stdio::null()).status().unwrap();
     assert!(status.success(), "couldn't kill engine {pid}");
 }
 
@@ -291,6 +301,7 @@ fn tcp_round_trips_through_a_real_wireguard_tunnel() {
         &fixture.tunnel,
         &EngineOptions {
             mode: EngineMode::Tunnel,
+            platform: Platform::current(),
             interface_name: "unused".into(),
             api_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, api_port)),
             api_secret: "e2e".into(),
@@ -298,6 +309,7 @@ fn tcp_round_trips_through_a_real_wireguard_tunnel() {
             host_ipv6: crate::engine::host_has_ipv6(),
             peer_address: None,
             bypass_addresses: Vec::new(),
+            hijack_dns: Vec::new(),
         },
     )
     .unwrap();
@@ -306,6 +318,8 @@ fn tcp_round_trips_through_a_real_wireguard_tunnel() {
     config["inbounds"] = json!([socks_inbound(socks_port)]);
     let client = start(&fixture.exe, &config);
     wait_for_port(socks_port);
+    // The engine opens its API a little after the proxy.
+    wait_for_port(api_port);
 
     let mut stream = socks_connect(socks_port, fixture.echo);
     stream.write_all(b"hello through the tunnel\n").unwrap();
@@ -356,6 +370,7 @@ fn tunnel_domains_resolve_and_route_through_the_tunnel() {
         &tunnel,
         &EngineOptions {
             mode: EngineMode::Tunnel,
+            platform: Platform::current(),
             interface_name: "unused".into(),
             api_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, api_port)),
             api_secret: "e2e".into(),
@@ -363,6 +378,7 @@ fn tunnel_domains_resolve_and_route_through_the_tunnel() {
             host_ipv6: crate::engine::host_has_ipv6(),
             peer_address: None,
             bypass_addresses: Vec::new(),
+            hijack_dns: Vec::new(),
         },
     )
     .unwrap();
@@ -375,6 +391,8 @@ fn tunnel_domains_resolve_and_route_through_the_tunnel() {
     config["route"]["rules"].as_array_mut().unwrap().insert(0, json!({ "inbound": "dns-in", "action": "hijack-dns" }));
     let client = start(&fixture.exe, &config);
     wait_for_port(socks_port);
+    // The engine opens its API a little after the proxy.
+    wait_for_port(api_port);
     let api = ClashApi::new(SocketAddr::from((Ipv4Addr::LOCALHOST, api_port)), "e2e");
     let route_to_echo = || {
         let snapshot = api.connections().unwrap();

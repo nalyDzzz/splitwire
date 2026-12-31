@@ -11,6 +11,8 @@ import { createMockBackend } from "./mock";
 import type {
   CommandError,
   Connection,
+  DesktopTheme,
+  Environment,
   ImportedTunnel,
   KeyPair,
   LogEntry,
@@ -38,7 +40,7 @@ export interface Backend {
   publicKey(privateKey: string): Promise<string>;
 
   getServiceStatus(): Promise<ServiceStatus>;
-  /** Runs the elevated service installer (shows a UAC prompt). */
+  /** Installs (or turns on) and starts the service, after a prompt for admin rights. */
   installService(): Promise<void>;
   connect(tunnelId: string): Promise<void>;
   disconnect(): Promise<void>;
@@ -47,14 +49,15 @@ export interface Backend {
   getLogs(after: number): Promise<LogEntry[]>;
 
   listProcesses(): Promise<ProcessInfo[]>;
-  /** Exe paths to PNG data URLs (null when the exe has no icon). */
+  /** Program paths to image data URLs (null when there's no icon). */
   getIcons(paths: string[]): Promise<Record<string, string | null>>;
-  /** Opens a file picker for .exe files. */
+  /** Opens a file picker for programs. */
   pickExecutable(): Promise<PickedApp | null>;
   pickFolder(): Promise<string | null>;
 
   getSettings(): Promise<Settings>;
   updateSettings(settings: Settings): Promise<Settings>;
+  getEnvironment(): Promise<Environment>;
 
   /** Called once the UI has rendered; the backend then shows the window (unless launched to the tray). */
   frontendReady(): Promise<void>;
@@ -65,8 +68,8 @@ export interface Backend {
   /** Asks GitHub for a newer release. */
   checkForUpdate(): Promise<UpdateInfo | null>;
   /**
-   * Downloads the update, verifies its signature and runs the installer
-   * (Windows asks for permission). On success the app exits and relaunches
+   * Downloads the update, verifies its signature and installs it (the system
+   * asks for permission). On success the app exits and relaunches
    * itself, so the promise only settles on failure.
    */
   installUpdate(): Promise<void>;
@@ -80,6 +83,8 @@ export interface Backend {
   /** A background check found a newer release. */
   onUpdateAvailable(handler: (update: UpdateInfo) => void): Promise<UnlistenFn>;
   onUpdateProgress(handler: (progress: UpdateProgress) => void): Promise<UnlistenFn>;
+  /** The desktop's theme changed. */
+  onThemeChanged(handler: (theme: DesktopTheme) => void): Promise<UnlistenFn>;
 }
 
 const tauriBackend: Backend = {
@@ -106,6 +111,7 @@ const tauriBackend: Backend = {
 
   getSettings: () => invoke("get_settings"),
   updateSettings: (settings) => invoke("update_settings", { settings }),
+  getEnvironment: () => invoke("get_environment"),
 
   frontendReady: () => invoke("frontend_ready"),
 
@@ -119,6 +125,7 @@ const tauriBackend: Backend = {
   onImport: (handler) => listen<ImportedTunnel>("import-tunnel", (e) => handler(e.payload)),
   onUpdateAvailable: (handler) => listen<UpdateInfo>("update-available", (e) => handler(e.payload)),
   onUpdateProgress: (handler) => listen<UpdateProgress>("update-progress", (e) => handler(e.payload)),
+  onThemeChanged: (handler) => listen<DesktopTheme>("theme-changed", (e) => handler(e.payload)),
 };
 
 export const api: Backend = isTauri() ? tauriBackend : createMockBackend();

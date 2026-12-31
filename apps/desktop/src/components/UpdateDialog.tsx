@@ -2,6 +2,7 @@ import { CircleArrowUp, RotateCw, TriangleAlert } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { formatBytes } from "@/lib/format";
+import { isLinux } from "@/lib/platform";
 import { useEngine, useStore } from "@/store";
 
 import { Button, Modal, Spinner } from "./ui";
@@ -69,7 +70,7 @@ export function UpdateDialog() {
             </div>
             <p className="mt-2 font-mono text-xs text-ink-3 tabular">
               {phase === "installing"
-                ? "Verified. Starting the installer; Splitwire will restart by itself."
+                ? "Verified. Installing; Splitwire will restart by itself."
                 : progress
                   ? `Downloading ${formatBytes(progress.downloaded)}${progress.total ? ` of ${formatBytes(progress.total)}` : ""}`
                   : "Starting download…"}
@@ -77,14 +78,17 @@ export function UpdateDialog() {
           </div>
         ) : (
           <ul className="flex flex-col gap-1.5 text-xs text-ink-3">
-            <li>Windows asks for permission, since the update also replaces the background service.</li>
+            <li>
+              {isLinux ? "You'll be asked for your password" : "Windows asks for permission"}, since the update also
+              replaces the background service.
+            </li>
             {live && <li>{live} disconnects for a few seconds while it installs, then reconnects.</li>}
             <li>The download is checked against Splitwire's signing key before anything runs.</li>
           </ul>
         )}
 
         {phase === "error" && error && (
-          <p className="flex items-start gap-2 rounded-lg border border-signal/35 bg-signal-deep/60 px-3 py-2 text-sm text-[#ffc9c2]">
+          <p className="flex items-start gap-2 rounded-lg border border-signal/35 bg-signal-deep/60 px-3 py-2 text-sm text-signal-2">
             <TriangleAlert size={15} className="mt-0.5 shrink-0 text-signal" />
             {error}
           </p>

@@ -3,6 +3,7 @@ import { ClipboardPaste, FileUp, Sparkles } from "lucide-react";
 
 import { Button } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
+import { isLinux } from "@/lib/platform";
 import { useStore } from "@/store";
 
 export function EmptyState() {
@@ -34,7 +35,7 @@ export function EmptyState() {
             initial={reduce ? false : { pathLength: 0 }}
             animate={{ pathLength: 1 }}
             transition={{ duration: 1.1, ease: [0.2, 0.9, 0.1, 1], delay: 0.2 }}
-            style={{ filter: "drop-shadow(0 0 6px rgba(255,174,52,.55))" }}
+            style={{ filter: "drop-shadow(0 0 6px color-mix(in srgb,var(--color-lamp) 55%,transparent))" }}
           />
           <rect x="244" y="112" width="12" height="12" rx="2" transform="rotate(45 250 118)" fill="var(--color-enamel)" stroke="var(--color-lamp)" strokeWidth="2" />
           <circle cx="16" cy="118" r="5" fill="var(--color-enamel)" stroke="var(--color-ink)" strokeWidth="2" />
@@ -69,9 +70,15 @@ export function EmptyState() {
         </div>
 
         <p className="mt-8 border-t border-rule pt-4 text-xs text-ink-3">
-          Moving from TunnlTo or WireSock? Import the same .conf. Its AllowedApps and DisallowedApps lists carry over.
-          TunnlTo keeps the tunnel you last used at{" "}
-          <span className="selectable font-mono text-ink-2">%LOCALAPPDATA%\TunnlTo\tunnel.conf</span>.
+          {isLinux ? (
+            "Any WireGuard .conf works, like the ones wg-quick uses. App lists from TunnlTo or WireSock carry over."
+          ) : (
+            <>
+              Moving from TunnlTo or WireSock? Import the same .conf. Its AllowedApps and DisallowedApps lists carry
+              over. TunnlTo keeps the tunnel you last used at{" "}
+              <span className="selectable font-mono text-ink-2">%LOCALAPPDATA%\TunnlTo\tunnel.conf</span>.
+            </>
+          )}
         </p>
       </div>
     </div>

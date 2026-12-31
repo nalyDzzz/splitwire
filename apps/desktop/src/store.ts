@@ -1,9 +1,11 @@
 import { create } from "zustand";
 
 import { api, errorMessage, isValidationError } from "./lib/api";
+import { applyTheme } from "./lib/theme";
 import type {
   Connection,
   EngineStatus,
+  Environment,
   ImportedTunnel,
   ProcessInfo,
   ServiceStatus,
@@ -55,6 +57,7 @@ interface State {
   processes: ProcessInfo[];
   icons: Record<string, string | null>;
   settings: Settings | null;
+  environment: Environment;
   /** Tunnel ids whose routing changed while they were connected. */
   stale: Record<string, boolean>;
   /** Field errors from the last failed save, keyed by tunnel id. */
@@ -113,6 +116,7 @@ export const useStore = create<State>((set, get) => ({
   processes: [],
   icons: {},
   settings: null,
+  environment: { tiling: false, updatesItself: true, theme: null },
   stale: {},
   errors: {},
   saving: {},
@@ -128,9 +132,10 @@ export const useStore = create<State>((set, get) => ({
   init() {
     // StrictMode mounts twice in development; only load and subscribe once.
     initialized ??= (async () => {
-      const [tunnels, settings, service] = await Promise.all([
+      const [tunnels, settings, environment, service] = await Promise.all([
         api.listTunnels(),
         api.getSettings(),
+        api.getEnvironment(),
         api.getServiceStatus().catch(
           (e): ServiceStatus => ({ kind: "unreachable", message: errorMessage(e) }),
         ),
@@ -140,11 +145,13 @@ export const useStore = create<State>((set, get) => ({
       set({
         tunnels,
         settings,
+        environment,
         service,
         selectedId: tunnels.some((t) => t.id === preferred) ? preferred : (tunnels[0]?.id ?? null),
         ready: true,
       });
 
+      await api.onThemeChanged((theme) => set((s) => ({ environment: { ...s.environment, theme } })));
       await api.onServiceStatus((next) => applyStatus(next));
       await api.onTunnelsChanged((next) => set({ tunnels: next }));
       await api.onImport((imported) => set({ dialog: { kind: "import", imported, mode: "file" } }));
@@ -342,9 +349,9 @@ export const useStore = create<State>((set, get) => ({
       await api.installService();
       const service = await api.getServiceStatus();
       applyStatus(service);
-      if (service.kind === "running") get().toast("Service installed");
+      if (service.kind === "running") get().toast("The service is running");
     } catch (error) {
-      get().toast(`Couldn't install the service: ${errorMessage(error)}`, "error");
+      get().toast(`Couldn't start the service: ${errorMessage(error)}`, "error");
     } finally {
       set({ busy: false });
     }
@@ -373,6 +380,15 @@ export const useStore = create<State>((set, get) => ({
   },
 }));
 
+// Keep the page's colors in step with the desktop's theme and the setting.
+let shownTheme: Environment["theme"] = null;
+useStore.subscribe(({ settings, environment }) => {
+  const theme = settings?.followDesktopTheme ? environment.theme : null;
+  if (theme === shownTheme) return;
+  shownTheme = theme;
+  applyTheme(theme);
+});
+
 function applyStatus(service: ServiceStatus) {
   const engine = engineOf(service);
   useStore.setState((s) => {
@@ -388,7 +404,11 @@ function applyStatus(service: ServiceStatus) {
             },
           ].slice(-HISTORY)
         : s.history;
-    return { service, history };
+    // Also changes outside the app: `splitwire connect` in a terminal.
+    const lastTunnelId = engine?.tunnelId ?? s.settings?.lastTunnelId;
+    const settings =
+      s.settings && lastTunnelId && s.settings.lastTunnelId !== lastTunnelId ? { ...s.settings, lastTunnelId } : s.settings;
+    return { service, history, settings };
   });
   syncConnectionsPolling(engine?.state === "connected");
 }

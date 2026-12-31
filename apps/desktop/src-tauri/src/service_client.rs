@@ -1,11 +1,10 @@
-//! Talks to the Splitwire service over its named pipe.
+//! Talks to the Splitwire service over its named pipe or Unix socket.
 
 use std::time::Duration;
 
 use serde::Serialize;
-use splitwire_core::consts::PIPE_NAME;
 use splitwire_core::ipc::{self, EngineStatus, Request, Response, MAX_MESSAGE_BYTES};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 /// Starting a tunnel waits on the service, which may stop the previous tunnel
 /// (up to 10 s), look up the server (10 s) and start sing-box (20 s).
@@ -38,6 +37,7 @@ pub async fn request(request: Request) -> Result<Response, ClientError> {
 
 #[cfg(windows)]
 async fn exchange(request: &Request) -> Result<Response, ClientError> {
+    use splitwire_core::consts::PIPE_NAME;
     use tokio::net::windows::named_pipe::ClientOptions;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PIPE_BUSY: i32 = 231;
@@ -53,17 +53,28 @@ async fn exchange(request: &Request) -> Result<Response, ClientError> {
         }
     };
 
-    let (reader, mut writer) = tokio::io::split(pipe);
+    converse(pipe, request).await
+}
+
+#[cfg(unix)]
+async fn exchange(request: &Request) -> Result<Response, ClientError> {
+    use std::io::ErrorKind;
+
+    match tokio::net::UnixStream::connect(splitwire_core::consts::SOCKET_PATH).await {
+        Ok(socket) => converse(socket, request).await,
+        // Refused: the service stopped without removing its socket.
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Err(ClientError::NotRunning),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn converse(stream: impl AsyncRead + AsyncWrite, request: &Request) -> Result<Response, ClientError> {
+    let (reader, mut writer) = tokio::io::split(stream);
     writer.write_all(&ipc::encode(request)).await?;
     writer.flush().await?;
     let mut line = String::new();
     BufReader::new(reader.take(MAX_MESSAGE_BYTES as u64)).read_line(&mut line).await?;
     serde_json::from_str(&line).map_err(|_| ClientError::Protocol)
-}
-
-#[cfg(not(windows))]
-async fn exchange(_request: &Request) -> Result<Response, ClientError> {
-    Err(ClientError::NotRunning)
 }
 
 /// What the UI shows about the service. Mirrors `ServiceStatus` in types.ts.
@@ -115,7 +126,7 @@ pub async fn probe(versions: &mut Option<(String, Option<String>)>) -> ServiceSt
     }
 }
 
-/// When the pipe isn't there: is the service installed at all?
+/// When nothing answers: is the service installed at all?
 #[cfg(windows)]
 fn installed_state() -> ServiceStatus {
     use splitwire_core::consts::SERVICE_NAME;
@@ -131,7 +142,13 @@ fn installed_state() -> ServiceStatus {
     }
 }
 
-#[cfg(not(windows))]
+/// The package brings the unit; "installed" means someone turned it on.
+#[cfg(unix)]
 fn installed_state() -> ServiceStatus {
-    ServiceStatus::NotInstalled
+    let unit = splitwire_core::consts::SYSTEMD_UNIT;
+    let enabled = std::path::Path::new("/etc/systemd/system/multi-user.target.wants").join(unit);
+    match enabled.symlink_metadata() {
+        Ok(_) => ServiceStatus::Stopped,
+        Err(_) => ServiceStatus::NotInstalled,
+    }
 }

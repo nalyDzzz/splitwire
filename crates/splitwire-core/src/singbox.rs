@@ -5,7 +5,8 @@
 //! path, destination and domain. Everything not matched goes out directly.
 //!
 //! The service generates this itself from a validated [`Tunnel`]; it never
-//! accepts raw engine config from clients, because sing-box runs as SYSTEM.
+//! accepts raw engine config from clients, because sing-box runs as SYSTEM or
+//! root.
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
@@ -13,7 +14,7 @@ use ipnet::IpNet;
 use serde_json::{json, Value};
 
 use crate::consts::{TUN_ADDRESS_V4, TUN_ADDRESS_V6};
-use crate::model::{normalize_domain, AppMode, AppRule, DnsMode, Tunnel};
+use crate::model::{normalize_domain, AppMode, AppRule, DnsMode, Platform, Tunnel};
 
 /// Outbound tags. The service reads these back from the engine's connection list.
 pub const TUNNEL_TAG: &str = "tunnel";
@@ -37,6 +38,8 @@ pub enum EngineMode {
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
     pub mode: EngineMode,
+    /// The system the engine runs on; decides how app rules match.
+    pub platform: Platform,
     pub interface_name: String,
     /// Where sing-box serves its Clash-compatible API (for stats and connections).
     pub api_listen: SocketAddr,
@@ -51,6 +54,10 @@ pub struct EngineOptions {
     /// Addresses of the tunnel's `bypass_hosts`, as resolved by the service.
     /// They go direct like `bypass_ips`.
     pub bypass_addresses: Vec<IpAddr>,
+    /// DNS servers that apps query directly, whose lookups the engine must
+    /// answer instead. Empty where the system sends lookups to the adapter's
+    /// own DNS address, as Windows and systemd-resolved do.
+    pub hijack_dns: Vec<IpAddr>,
 }
 
 pub fn build_config(tunnel: &Tunnel, opts: &EngineOptions) -> Result<Value, String> {
@@ -107,7 +114,7 @@ pub fn build_config(tunnel: &Tunnel, opts: &EngineOptions) -> Result<Value, Stri
 
     // Where in-scope traffic goes.
     let to_tunnel = if blocked { json!({ "action": "reject" }) } else { json!({ "outbound": TUNNEL_TAG }) };
-    let bypass = bypass_nets(tunnel, opts);
+    let bypass = bypass_nets(tunnel, &opts.bypass_addresses);
 
     let mut tun = json!({
         "type": "tun",
@@ -121,20 +128,30 @@ pub fn build_config(tunnel: &Tunnel, opts: &EngineOptions) -> Result<Value, Stri
         "mtu": 9000,
         "auto_route": true,
         "strict_route": true,
-        // The default "mixed" stack hands TCP to Windows through a local
+        // The default "mixed" stack hands TCP to the system through a local
         // listener, which only works if a firewall rule lets it in. When
         // the firewall blocks it, every TCP connection stalls and Windows'
-        // dead-gateway detection silently routes around the tunnel. The
-        // userspace stack has no such dependency.
+        // dead-gateway detection silently routes around the tunnel (on
+        // Linux, UFW's default rules block it). The userspace stack has no
+        // such dependency.
         "stack": "gvisor",
+        // On Linux, sing-box recommends "auto_redirect". It's left off on
+        // purpose: it redirects connections with nftables rules that outlive
+        // a killed engine, which would cut the whole machine off. Routes
+        // vanish with the adapter.
     });
-    // Bypassed destinations are left out of the adapter's routes, so Windows
+    // Bypassed destinations are left out of the adapter's routes, so the system
     // sends them out the normal connection and the engine never sees them.
     // Going direct through the adapter isn't the same: the engine re-creates
     // each connection from its own socket, so apps see the adapter's address
     // as their own and the outside sees a different port. Peer-to-peer apps
     // (remote desktop, games) advertise that address and fail to connect.
-    if !bypass.is_empty() {
+    //
+    // On Linux the service does this with routing rules instead. sing-box
+    // would cover everything but these addresses with specific routes, which
+    // there come before the machine's own: anything on the local network, and
+    // replies to whoever connects to this machine, would go into the adapter.
+    if !bypass.is_empty() && opts.platform == Platform::Windows {
         tun["route_exclude_address"] = json!(nets(&bypass));
     }
 
@@ -148,7 +165,7 @@ pub fn build_config(tunnel: &Tunnel, opts: &EngineOptions) -> Result<Value, Stri
             "auto_detect_interface": true,
             "find_process": true,
             "default_domain_resolver": DNS_DIRECT_TAG,
-            "rules": route_rules(tunnel, &domains, &bypass, opts.host_ipv6, &to_tunnel),
+            "rules": route_rules(tunnel, opts, &domains, &bypass, &to_tunnel),
             "final": DIRECT_TAG,
         },
         "experimental": {
@@ -197,9 +214,9 @@ fn wireguard_endpoint(tunnel: &Tunnel, peer_address: Option<IpAddr>) -> Result<V
 
 /// Destinations that go direct: `bypass_ips`, then the addresses found for
 /// `bypass_hosts`, without duplicates.
-fn bypass_nets(tunnel: &Tunnel, opts: &EngineOptions) -> Vec<IpNet> {
+pub fn bypass_nets(tunnel: &Tunnel, addresses: &[IpAddr]) -> Vec<IpNet> {
     let mut out = tunnel.routing.bypass_ips.clone();
-    for net in opts.bypass_addresses.iter().map(|ip| IpNet::from(*ip)) {
+    for net in addresses.iter().map(|ip| IpNet::from(*ip)) {
         if !out.contains(&net) {
             out.push(net);
         }
@@ -217,19 +234,26 @@ fn domains(tunnel: &Tunnel) -> Vec<String> {
 
 /// `to_tunnel` is merged into the rules that pick tunneled traffic: an
 /// outbound normally, a reject action in [`EngineMode::Blocked`].
-fn route_rules(tunnel: &Tunnel, domains: &[String], bypass: &[IpNet], host_ipv6: bool, to_tunnel: &Value) -> Vec<Value> {
+fn route_rules(tunnel: &Tunnel, opts: &EngineOptions, domains: &[String], bypass: &[IpNet], to_tunnel: &Value) -> Vec<Value> {
     let routing = &tunnel.routing;
+    let host_ipv6 = opts.host_ipv6;
+    let regexes = |rules: &[AppRule]| regexes(rules, opts.platform);
     // Refusing straight away (TCP reset / ICMP unreachable) makes apps fall
     // back to IPv4 at once, instead of waiting on a connection that can't work.
     let reject_ipv6 = json!({ "ip_version": 6, "action": "reject" });
-    let mut rules = vec![
+    let mut rules = Vec::new();
+    if !opts.hijack_dns.is_empty() {
+        let servers: Vec<IpNet> = opts.hijack_dns.iter().map(|ip| IpNet::from(*ip)).collect();
+        rules.push(json!({ "ip_cidr": nets(&servers), "port": 53, "action": "hijack-dns" }));
+    }
+    rules.push(
         // Only client-first protocols, so server-first ones (MySQL, SSH...)
         // aren't delayed waiting for the sniffer. The name it finds (TLS
         // server name, HTTP host) is shown in the connection list, and
         // matches tunnel domains more reliably than a DNS answer can: a
         // shared IP maps back to whichever name was looked up last.
         json!({ "port": [80, 443], "action": "sniff", "sniffer": ["http", "tls", "quic"] }),
-    ];
+    );
     if !host_ipv6 && !tunnel.has_ipv6_address() {
         // Nothing can carry IPv6.
         rules.push(reject_ipv6.clone());
@@ -239,7 +263,7 @@ fn route_rules(tunnel: &Tunnel, domains: &[String], bypass: &[IpNet], host_ipv6:
         rules.push(json!({ "process_path_regex": regexes(&routing.bypass_apps), "outbound": DIRECT_TAG }));
     }
     if !bypass.is_empty() {
-        // These normally never reach the adapter (see route_exclude_address),
+        // These normally never reach the adapter (see above),
         // but anything that still does, such as an app bound to the adapter's
         // address, must not end up in the tunnel.
         rules.push(json!({ "ip_cidr": nets(bypass), "outbound": DIRECT_TAG }));
@@ -323,8 +347,8 @@ fn nets(nets: &[IpNet]) -> Vec<String> {
     nets.iter().map(ToString::to_string).collect()
 }
 
-fn regexes(rules: &[AppRule]) -> Vec<String> {
-    let mut out: Vec<String> = rules.iter().map(AppRule::to_path_regex).collect();
+fn regexes(rules: &[AppRule], platform: Platform) -> Vec<String> {
+    let mut out: Vec<String> = rules.iter().map(|rule| rule.to_path_regex(platform)).collect();
     out.dedup();
     out
 }
@@ -360,6 +384,7 @@ mod tests {
     fn opts() -> EngineOptions {
         EngineOptions {
             mode: EngineMode::Tunnel,
+            platform: Platform::Windows,
             interface_name: "Splitwire".into(),
             api_listen: "127.0.0.1:19090".parse().unwrap(),
             api_secret: "secret".into(),
@@ -367,7 +392,23 @@ mod tests {
             host_ipv6: true,
             peer_address: None,
             bypass_addresses: Vec::new(),
+            hijack_dns: Vec::new(),
         }
+    }
+
+    #[test]
+    fn linux_matches_linux_paths_and_can_hijack_plain_dns() {
+        let routing = Routing { apps: vec![AppRule::name("node")], ..Routing::default() };
+        let linux = EngineOptions {
+            platform: Platform::Linux,
+            hijack_dns: vec!["192.168.1.1".parse().unwrap()],
+            ..opts()
+        };
+        let config = build_config(&tunnel(routing, &["10.8.0.2/24"]), &linux).unwrap();
+        let rules = config["route"]["rules"].as_array().unwrap();
+        // Before anything can send the lookup elsewhere.
+        assert_eq!(rules[0], json!({ "ip_cidr": ["192.168.1.1/32"], "port": 53, "action": "hijack-dns" }));
+        assert_eq!(rules.last().unwrap()["process_path_regex"][0], r"(?i)(?:^|/)node(?: \(deleted\))?$");
     }
 
     #[test]
@@ -445,6 +486,11 @@ mod tests {
         // Nothing to exclude: the key is left out.
         let config = build_config(&tunnel(Routing::default(), &["10.8.0.2/24"]), &opts()).unwrap();
         assert!(config["inbounds"][0].get("route_exclude_address").is_none());
+
+        // On Linux the service adds routing rules for them.
+        let linux = build_config(&t, &EngineOptions { platform: Platform::Linux, ..opts() }).unwrap();
+        assert!(linux["inbounds"][0].get("route_exclude_address").is_none());
+        assert_eq!(bypass_nets(&t, &["203.0.113.7".parse().unwrap(), "198.51.100.20".parse().unwrap()]).len(), 3);
     }
 
     #[test]
@@ -675,7 +721,7 @@ mod tests {
     #[test]
     fn sing_box_accepts_generated_configs() {
         let exe = std::env::var("SPLITWIRE_SING_BOX").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/sing-box/sing-box.exe")
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/sing-box").join(crate::consts::ENGINE_EXE)
         });
         if !exe.exists() {
             eprintln!("skipping: {} not found", exe.display());
@@ -702,6 +748,7 @@ mod tests {
         let hosts = [
             opts(),
             EngineOptions { host_ipv6: false, ..opts() },
+            EngineOptions { platform: Platform::Linux, hijack_dns: vec!["192.168.1.1".parse().unwrap()], ..opts() },
             EngineOptions { peer_address: Some("203.0.113.10".parse().unwrap()), ..opts() },
             EngineOptions { mode: EngineMode::Blocked, ..opts() },
             EngineOptions { mode: EngineMode::Blocked, host_ipv6: false, ..opts() },

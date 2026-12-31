@@ -11,6 +11,7 @@ import { Power, RotateCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 
 import { formatClock, formatDuration, plural, rateParts } from "@/lib/format";
+import { ASKS_PERMISSION, isLinux } from "@/lib/platform";
 import { ruleIconPath, ruleLabel } from "@/lib/rules";
 import type { Blocking, Connection, EngineStatus, Routing, ServiceStatus, Tunnel } from "@/lib/types";
 import { useStore, type TrafficSample } from "@/store";
@@ -123,7 +124,7 @@ export function RoutePanel({
         aria-hidden
         className="pointer-events-none absolute inset-0 opacity-[0.35]"
         style={{
-          backgroundImage: "radial-gradient(circle at 1px 1px, rgba(155,166,170,.09) 1px, transparent 0)",
+          backgroundImage: "radial-gradient(circle at 1px 1px, color-mix(in srgb,var(--color-ink-2) 9%,transparent) 1px, transparent 0)",
           backgroundSize: "14px 14px",
         }}
       />
@@ -493,16 +494,23 @@ function StateBlock({
     case "unavailable": {
       tone = "dim";
       if (service?.kind === "notInstalled") {
-        title = "Service not installed";
-        detail = "Splitwire routes traffic through a small background service. Windows asks for permission once.";
+        title = isLinux ? "Service not turned on" : "Service not installed";
+        detail = `Splitwire routes traffic through a small background service. ${ASKS_PERMISSION}`;
         actions = (
           <Button variant="primary" size="lg" onClick={installService} disabled={busy} icon={busy ? <Spinner /> : <ShieldAlert size={16} />}>
-            {busy ? "Installing…" : "Install service"}
+            {busy ? "Setting up…" : isLinux ? "Turn on the service" : "Install service"}
           </Button>
         );
       } else if (service?.kind === "stopped") {
         title = "Service stopped";
-        detail = "Start “Splitwire Tunnel Service” in Windows Services, then connect again.";
+        detail = isLinux
+          ? "The background service is turned on but isn't running."
+          : "Start “Splitwire Tunnel Service” in Windows Services, then connect again.";
+        actions = isLinux && (
+          <Button variant="primary" size="lg" onClick={installService} disabled={busy} icon={busy ? <Spinner /> : <ShieldAlert size={16} />}>
+            {busy ? "Starting…" : "Start the service"}
+          </Button>
+        );
       } else if (service?.kind === "unreachable") {
         title = "Can't reach the service";
         detail = service.message;
@@ -597,7 +605,7 @@ function StateBlock({
               : `${scopeApps} use your normal connection until it's back.`;
       detail = (
         <span className="flex flex-col gap-0.5">
-          <span className={clsx(blocking === "off" ? "text-ink-2" : "text-[#ffb3ab]")}>{held}</span>
+          <span className={clsx(blocking === "off" ? "text-ink-2" : "text-signal-2")}>{held}</span>
           <span className="line-clamp-1 text-xs text-ink-3" title={engine?.error ?? undefined}>
             {/* `now` only ticks once a second; read the clock so the first value isn't a second off. */}
             {retryAt ? `Next try in ${Math.max(1, Math.ceil((retryAt - Date.now()) / 1000))} s` : "Trying now…"}

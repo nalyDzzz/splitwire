@@ -3,6 +3,8 @@
 
 # Node
 node_modules/
+# pnpm puts its store here when the home folder is on another disk
+/.pnpm-store/
 dist/
 *.tsbuildinfo
 

@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AppIcon } from "@/components/AppIcon";
 import { Segmented, TextInput } from "@/components/ui";
 import { basename, formatAge, formatBytes } from "@/lib/format";
+import { stripExe } from "@/lib/rules";
 import type { Route } from "@/lib/types";
 import { useStore } from "@/store";
 
@@ -92,7 +93,7 @@ export function ConnectionsView({ live }: { live: boolean }) {
               >
                 <span className="flex min-w-0 items-center gap-2.5">
                   <AppIcon path={c.processPath} name={name} size={18} />
-                  <span className="truncate text-ink">{name.replace(/\.exe$/i, "")}</span>
+                  <span className="truncate text-ink">{stripExe(name)}</span>
                 </span>
                 <span className="selectable flex min-w-0 items-baseline gap-1.5 font-mono text-xs text-ink-2">
                   {c.network !== "tcp" && (
