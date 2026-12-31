@@ -4,7 +4,7 @@
 # makepkg here: it downloads the tagged source.
 
 # Set by scripts/bump-version.mjs.
-_version=0.4.1
+_version=0.5.0
 pkgname=splitwire
 pkgver=${_version/-/}
 pkgrel=1
