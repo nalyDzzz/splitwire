@@ -110,6 +110,9 @@ jobs:
             --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \
             --notes-file changes.md \
             --out release/latest.json
+          # latest.json carries the signature. Published under this name, pacman
+          # takes it for a PGP signature and refuses the package.
+          rm "release/$PACKAGE.sig"
           { cat .github/release-notes.md; echo; cat changes.md; } > body.md
 
       - name: Checksums
