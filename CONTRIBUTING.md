@@ -60,8 +60,9 @@ Turn off other split-tunneling tools (TunnlTo, WireSock) while testing. If Split
 | `crates/splitwire-service` | The privileged service: named pipe or socket server, sing-box supervisor, kill switch, stats, health probe. `win.rs`, `linux.rs` and `systemd.rs` hold what differs per system |
 | `apps/desktop/src-tauri` | Tauri host: tunnel storage, process list and icons, tray, commands, and on Linux the command line and Omarchy theme |
 | `apps/desktop/src` | React UI |
+| `install.sh` | The one-line installer for Omarchy and Arch Linux |
 | `packaging/` | systemd unit, polkit policy, launcher entry and `PKGBUILD` for Linux |
-| `tests/linux` | End-to-end tests of the installed Linux package |
+| `tests/linux` | End-to-end tests of the installed Linux package, and of `install.sh` |
 | `scripts/` | Engine download, installer and package builds, version bump |
 
 The UI talks to Rust only through `apps/desktop/src/lib/api.ts`. Its types (`src/lib/types.ts`) mirror the Rust ones, so change both together.
@@ -99,17 +100,25 @@ CI runs all of it. Run it yourself when you change routing, DNS or the kill swit
 2. Commit, then `git tag v0.2.0 && git push && git push --tags`.
 3. The **Release** workflow:
    - builds the Windows installer and the Arch package;
-   - signs both for the in-app updater;
-   - writes `latest.json`;
+   - signs both for the in-app updater, and the package for pacman;
+   - writes `latest.json`, and the package list for the pacman repository;
    - publishes everything with checksums and generated notes.
 
-   Tags with a suffix (`v0.2.0-beta.1`) are published as prereleases. Prereleases aren't offered as in-app updates, because the app reads `releases/latest/download/latest.json`.
+   Tags with a suffix (`v0.2.0-beta.1`) are published as prereleases. Prereleases aren't offered as in-app updates, because the app reads `releases/latest/download/latest.json`. pacman reads its package list from the same place, so they aren't offered as system updates either.
 
 ### The update signing key
 
 In-app updates are verified against the public key in `apps/desktop/src-tauri/tauri.conf.json` (`plugins.updater.pubkey`).
 
 The matching private key lives in the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Keep an offline backup of both, for example in a password manager. If the key is lost, existing installs can't be updated in-app any more; users would have to reinstall by hand.
+
+### The pacman signing key
+
+`install.sh` sets up a pacman repository that is simply the latest GitHub release: `packaging/arch/repository.sh` makes its files. pacman verifies them against the public key in `install.sh`.
+
+The matching private key is the repository secret `PACMAN_SIGNING_KEY`. Keep an offline backup of it too. If it's lost or replaced, everyone who used `install.sh` has to run the new one before their system updates work again.
+
+After changing `install.sh` or `repository.sh`, run `tests/linux/install.sh` in a container, as it explains at the top. CI runs it too.
 
 ### Testing updates locally
 

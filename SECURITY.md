@@ -16,5 +16,6 @@ Please **don't open a public issue**. Use GitHub's private reporting instead: **
 - **No orphaned engine.** sing-box can't outlive the service: it runs inside a kill-on-close job object on Windows, and the kernel kills it with its parent on Linux.
 - **The kill switch can't lock you out.** Its rules belong to the service, so the system removes them as soon as it stops or crashes: they're in a dynamic Windows Filtering Platform session on Windows, and in an nftables table with an owner on Linux.
 - **Signed updates.** In-app updates are checked against the public key built into the app before the installer or package manager runs. Installing one takes administrator approval, or your password on Linux, where the file is checked once more after you've entered it. Signatures are bound to their version, so a manifest can't pair a new version number with an old (or different) installer.
+- **Signed packages on Linux.** `install.sh` has pacman trust one key, the project's, and pacman refuses packages from Splitwire's repository that aren't signed with it.
 
 Anything that breaks one of these is a vulnerability worth reporting.

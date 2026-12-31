@@ -31,3 +31,10 @@ jobs:
           name: arch-package
           path: target/arch/*.pkg.tar.zst
           if-no-files-found: error
+
+      # The one-line installer, against a repository made here. Last, because
+      # it installs packages and changes pacman's settings.
+      - name: Test install.sh
+        run: |
+          pacman -S --noconfirm --needed python
+          tests/linux/install.sh target/arch/*.pkg.tar.zst
